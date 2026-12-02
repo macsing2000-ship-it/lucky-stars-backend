@@ -260,9 +260,9 @@ CASES_CONFIG = {
 DAILY_CASE_CONFIG = {
     "title": "Ежедневный", "icon": "🎁",
     "prizes": [
-        _tickets(1, 6987), _tickets(3, 600), _rub(2, 1500), _rub(5, 500),
+        _tickets(1, 6973), _tickets(3, 600), _rub(2, 1500), _rub(5, 500),
         _gift("heart", 150), _gift("bear", 150), _gift("rose", 50), _gift("box", 50),
-        _gift("cake", 8), _gift("cup", 3), _nft_item("tama_gadget", 2),
+        _gift("cake", 8), _gift("cup", 3), _nft_item("tama_gadget", 16),
     ],
 }
 
@@ -1587,6 +1587,21 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
 
 # ----------------- API: ПОЛУЧЕНИЕ ЮЗЕРА И СТАТУСА ЗАДАНИЙ -----------------
 
+_PROFILE_SEEN = {}
+
+def remember_profile(user_id: int, tg_user):
+    """Сохраняет имя и фото игрока из подписанных данных Telegram (только при изменении)."""
+    if not tg_user:
+        return
+    key = (tg_user.get("first_name") or "", tg_user.get("photo_url") or "")
+    if _PROFILE_SEEN.get(user_id) == key:
+        return
+    try:
+        database.upsert_profile(user_id, key[0], key[1])
+        _PROFILE_SEEN[user_id] = key
+    except Exception as e:
+        logger.warning(f"Профиль {user_id}: {e}")
+
 @app.get("/api/user/{user_id}")
 def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
     username = require_auth(user_id, x_telegram_init_data, username)
@@ -1596,6 +1611,7 @@ def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Heade
             tg_u = verify_init_data(x_telegram_init_data)
             if tg_u is not None:
                 database.set_premium_flag(user_id, bool(tg_u.get("is_premium")))
+                remember_profile(user_id, tg_u)
         except Exception as pe:
             logger.error(f"Ошибка записи Premium: {pe}")
         try:
@@ -1845,6 +1861,9 @@ def crash_point() -> float:
     r = secrets.randbelow(10 ** 9) / 10 ** 9
     return max(1.0, min(_fix(GAME_RTP / (1 - r)), CRASH_MAX))
 
+def _display(prof: dict) -> str:
+    return ((prof.get("username") or prof.get("first_name") or "Игрок").strip().lstrip("@")) or "Игрок"
+
 def _mask(username: str) -> str:
     return "@" + username[:3] + "***" if username else "Игрок***"
 
@@ -1954,7 +1973,8 @@ async def crash_bet(req: CrashBet, x_telegram_init_data: str = Header(default=""
             raise HTTPException(status_code=409, detail="Ставка уже сделана")
         if sid == "funds":
             raise HTTPException(status_code=400, detail="Недостаточно средств")
-    CR["bets"][req.user_id] = {"user_id": req.user_id, "name": _mask(database.get_username(req.user_id)), "amount": amount, "kind": state["kind"],
+    prof = database.get_profile(req.user_id)
+    CR["bets"][req.user_id] = {"user_id": req.user_id, "name": _display(prof), "photo": prof.get("photo_url"), "amount": amount, "kind": state["kind"],
                                "gift": gift_info, "gift_id": state.get("gift_id"), "auto": auto, "sid": sid, "demo": req.demo,
                                "status": "active", "mult": None, "payout": 0.0}
     return {"ok": True, "amount": amount, "kind": state["kind"], "balance": bal}
@@ -1985,10 +2005,97 @@ async def crash_state(user_id: int, x_telegram_init_data: str = Header(default="
     shown = sorted((b for b in CR["bets"].values() if not b["demo"]), key=lambda b: -b["amount"])
     out = {"round": CR["id"], "phase": CR["phase"], "now": now, "until": CR["until"], "t0": CR["t0"], "k": CRASH_K,
            "history": CR["history"], "crash": CR["crash"] if CR["phase"] == "crashed" else None,
-           "bets": [{"name": b["name"], "amount": b["amount"], "kind": b["kind"], "gift": b["gift"], "status": b["status"], "mult": b["mult"]} for b in shown[:40]],
+           "bets": [{"uid": b["user_id"], "name": b["name"], "photo": b.get("photo"), "amount": b["amount"], "kind": b["kind"], "gift": b["gift"], "status": b["status"], "mult": b["mult"]} for b in shown[:40]],
            "bets_total": len(shown), "pool": round(sum(b["amount"] for b in shown), 2), "mine": _crash_mine(user_id),
            "min_bet": CRASH_MIN_BET, "gift_min_stars": CRASH_GIFT_MIN_STARS}
     return out
+
+
+# ----------------- API: ПРОФИЛЬ ИГРОКА -----------------
+GAME_LABELS = {"mines": "Мины", "crash": "Краш", "dice": "Кости", "coin": "Монетка"}
+
+@app.get("/api/player/{target_id}")
+async def player_profile(target_id: int, x_telegram_init_data: str = Header(default="")):
+    if not ALLOW_UNSIGNED and verify_init_data(x_telegram_init_data) is None:
+        raise HTTPException(status_code=401, detail="Сессия недействительна")
+    raw = database.get_player_stats(target_id)
+    if not raw:
+        raise HTTPException(status_code=404, detail="Игрок не найден")
+    u, lucky, cases, sessions = raw["user"], raw["lucky"], raw["cases"], raw["sessions"]
+    total = {"Lucky Buy": float(lucky["total"]), "Кейсы": float(cases["total"])}
+    c30 = float(lucky["c30"]) + float(cases["c30"])
+    games = int(lucky["n"]) + int(cases["n"]); wins = int(lucky["w"]) + int(cases["w"])
+    best = [(float(lucky["best"] or 0) * STAR_PRICE_RUB, "Lucky Buy"), (float(cases["best_value"]), cases["best_title"] or "Кейс")]
+    for s in sessions:
+        label = GAME_LABELS.get(s["game"], s["game"])
+        total[label] = total.get(label, 0.0) + float(s["total"]); c30 += float(s["c30"])
+        games += int(s["n"]); wins += int(s["w"]); best.append((float(s["best"]), label))
+    top_amount, top_title = max(best, key=lambda x: x[0])
+    spent = sum(total.values())
+    fav = max(total.items(), key=lambda x: x[1]) if spent > 0 else None
+    return {"uid": target_id, "name": _display(u), "photo": u.get("photo_url"), "since": u["created_at"].isoformat() if u.get("created_at") else None,
+            "best": {"amount": round(top_amount, 2), "title": top_title} if top_amount > 0 else None,
+            "turnover30": round(c30, 2), "favorite": {"game": fav[0], "pct": round(fav[1] * 100 / spent)} if fav else None,
+            "games": games, "wins": wins}
+
+
+# ----------------- API: КАРТИНКИ ДЛЯ «ПОХВАСТАТЬСЯ» -----------------
+SHARES = {}
+SHARE_TTL = 6 * 3600
+SHARE_MAX = 300
+
+class ShareUpload(BaseModel):
+    user_id: int
+    image: str
+
+@app.post("/api/share/upload")
+async def share_upload(req: ShareUpload, x_telegram_init_data: str = Header(default="")):
+    require_auth(req.user_id, x_telegram_init_data)
+    try:
+        raw = base64.b64decode(req.image.split(",")[-1])
+    except Exception:
+        raise HTTPException(status_code=400, detail="Неверная картинка")
+    if len(raw) > 900_000 or raw[:3] != b"\xff\xd8\xff":
+        raise HTTPException(status_code=400, detail="Нужен JPEG до 900 КБ")
+    now = time.time()
+    for k in [k for k, (_, t) in SHARES.items() if now - t > SHARE_TTL]:
+        SHARES.pop(k, None)
+    while len(SHARES) >= SHARE_MAX:
+        SHARES.pop(min(SHARES, key=lambda k: SHARES[k][1]), None)
+    sid = secrets.token_urlsafe(10)
+    SHARES[sid] = (raw, now)
+    return {"id": sid, "url": f"{BASE_URL}/share/{sid}.jpg"}
+
+@app.get("/share/{sid}.jpg")
+async def share_image(sid: str):
+    item = SHARES.get(sid)
+    if not item:
+        raise HTTPException(status_code=404, detail="Не найдено")
+    return Response(item[0], media_type="image/jpeg", headers={"Cache-Control": "public, max-age=21600"})
+
+class SharePrepare(BaseModel):
+    user_id: int
+    share_id: str
+    caption: str
+    button_url: str = ""
+
+@app.post("/api/share/prepare")
+async def share_prepare(req: SharePrepare, x_telegram_init_data: str = Header(default="")):
+    """Готовит сообщение с картинкой для tg.shareMessage: игрок выбирает чат и отправляет от своего имени."""
+    require_auth(req.user_id, x_telegram_init_data)
+    if req.share_id not in SHARES:
+        raise HTTPException(status_code=400, detail="Картинка устарела, попробуйте ещё раз")
+    url = f"{BASE_URL}/share/{req.share_id}.jpg"
+    result = {"type": "photo", "id": req.share_id[:60], "photo_url": url, "thumbnail_url": url, "photo_width": 1080, "photo_height": 1080,
+              "caption": req.caption[:900]}
+    if req.button_url.startswith("https://t.me/"):
+        result["reply_markup"] = {"inline_keyboard": [[{"text": "🎰 Играть", "url": req.button_url}]]}
+    data = await tg_api("savePreparedInlineMessage", {"user_id": req.user_id, "result": result, "allow_user_chats": True,
+                                                       "allow_bot_chats": False, "allow_group_chats": True, "allow_channel_chats": True})
+    if not data.get("ok"):
+        logger.warning(f"savePreparedInlineMessage: {data}")
+        raise HTTPException(status_code=502, detail="Telegram не принял сообщение")
+    return {"prepared_id": data["result"]["id"]}
 
 
 # ----------------- API: ОНЛАЙН -----------------
@@ -2001,6 +2108,7 @@ class PingReq(BaseModel):
 @app.post("/api/ping")
 async def ping(req: PingReq, x_telegram_init_data: str = Header(default="")):
     require_auth(req.user_id, x_telegram_init_data)
+    remember_profile(req.user_id, verify_init_data(x_telegram_init_data))
     now = time.time()
     ONLINE[req.user_id] = now
     if len(ONLINE) > 5000:
@@ -2045,7 +2153,7 @@ def _task(task_id: str):
 async def task_start_api(req: TaskRef, x_telegram_init_data: str = Header(default="")):
     require_auth(req.user_id, x_telegram_init_data)
     t = _task(req.task_id)
-    if t["kind"] == "visit" and _tasks_unlocked(req.user_id):
+    if t["kind"] == "visit":
         database.task_start(req.user_id, t["id"])
     return {"ok": True}
 
@@ -2068,6 +2176,8 @@ async def task_claim(req: TaskRef, x_telegram_init_data: str = Header(default=""
         except Exception as e:
             logger.error(f"Проверка задания {t['id']}: {e}")
             raise HTTPException(status_code=400, detail="Не удалось проверить. Бот должен быть администратором канала/чата.")
+        if not ok and req.user_id in ADMIN_IDS:
+            ok = True   # владелец чата пишет анонимно от имени группы — его членство через API может не определиться
         if not ok:
             raise HTTPException(status_code=400, detail="Вы ещё не выполнили задание")
     else:

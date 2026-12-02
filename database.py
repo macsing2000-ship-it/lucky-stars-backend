@@ -45,6 +45,8 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0.0;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS has_deposited BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited NUMERIC(14, 2) DEFAULT 0;")
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url TEXT;")
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_daily DATE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_streak INTEGER DEFAULT 0;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS app_opened_at TIMESTAMP;")
@@ -333,17 +335,16 @@ def log_live_drop(user_id: int, username: str, event_type: str, title: str, icon
 def get_live_feed(limit: int = 15):
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT id, username, event_type, title, icon, created_at FROM live_drops ORDER BY id DESC LIMIT %s", (limit,))
+            cursor.execute(
+                "SELECT d.id, d.user_id, d.username, d.event_type, d.title, d.icon, u.photo_url, u.first_name "
+                "FROM live_drops d LEFT JOIN users u ON u.user_id = d.user_id ORDER BY d.id DESC LIMIT %s", (limit,))
             rows = cursor.fetchall()
-            
             feed = []
             for r in rows:
+                name = ((r["username"] or r["first_name"] or "Игрок")).strip().lstrip("@") or "Игрок"
                 feed.append({
-                    "id": r["id"],
-                    "user": mask_username(r["username"]),
-                    "event_type": r["event_type"],
-                    "title": r["title"],
-                    "icon": r["icon"]
+                    "id": r["id"], "uid": r["user_id"], "name": name, "photo": r["photo_url"],
+                    "user": mask_username(r["username"]), "event_type": r["event_type"], "title": r["title"], "icon": r["icon"]
                 })
             # Только реальные события: выдуманные выигрыши вводят игроков в заблуждение
             return feed
@@ -1146,3 +1147,42 @@ def active_sessions(game: str):
             cursor.execute("SELECT id FROM game_sessions WHERE game = %s AND status = 'active'", (game,))
             ids = [r["id"] for r in cursor.fetchall()]
     return [game_get(i) for i in ids]
+
+
+# ---------------- Профиль игрока ----------------
+def upsert_profile(user_id: int, first_name: str, photo_url: str):
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("UPDATE users SET first_name = %s, photo_url = %s WHERE user_id = %s", (first_name or None, photo_url or None, user_id))
+            conn.commit()
+
+def get_profile(user_id: int):
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT username, first_name, photo_url FROM users WHERE user_id = %s", (user_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else {"username": "", "first_name": "", "photo_url": None}
+
+def get_player_stats(user_id: int):
+    """Сырые данные для публичной карточки игрока: Lucky Buy, кейсы и игры из game_sessions."""
+    with get_connection() as conn:
+        with conn.cursor() as c:
+            c.execute("SELECT username, first_name, photo_url, created_at FROM users WHERE user_id = %s", (user_id,))
+            u = c.fetchone()
+            if not u:
+                return None
+            c.execute("SELECT COALESCE(SUM(cost), 0) AS total, COALESCE(SUM(cost) FILTER (WHERE created_at > NOW() - INTERVAL '30 days'), 0) AS c30, "
+                      "COUNT(*) AS n, COUNT(*) FILTER (WHERE is_win = 1) AS w, MAX(stars) FILTER (WHERE is_win = 1) AS best FROM games WHERE user_id = %s", (user_id,))
+            lucky = dict(c.fetchone())
+            c.execute("SELECT COALESCE(SUM(cost), 0) AS total, COALESCE(SUM(cost) FILTER (WHERE created_at > NOW() - INTERVAL '30 days'), 0) AS c30, "
+                      "COUNT(*) AS n, COUNT(*) FILTER (WHERE prize_value >= cost) AS w FROM case_opens WHERE user_id = %s", (user_id,))
+            cases = dict(c.fetchone())
+            c.execute("SELECT prize_title, prize_value FROM case_opens WHERE user_id = %s ORDER BY prize_value DESC LIMIT 1", (user_id,))
+            row = c.fetchone()
+            cases["best_title"] = row["prize_title"] if row else None
+            cases["best_value"] = float(row["prize_value"]) if row else 0.0
+            c.execute("SELECT game, COALESCE(SUM(bet), 0) AS total, COALESCE(SUM(bet) FILTER (WHERE created_at > NOW() - INTERVAL '30 days'), 0) AS c30, "
+                      "COUNT(*) AS n, COUNT(*) FILTER (WHERE payout > 0) AS w, COALESCE(MAX(payout), 0) AS best FROM game_sessions "
+                      "WHERE user_id = %s AND NOT demo AND status NOT IN ('active', 'abandoned', 'refunded') GROUP BY game", (user_id,))
+            sessions = [dict(r) for r in c.fetchall()]
+    return {"user": dict(u), "lucky": lucky, "cases": cases, "sessions": sessions}

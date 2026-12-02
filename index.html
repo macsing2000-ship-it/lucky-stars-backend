@@ -995,8 +995,38 @@
     .bet-line .bl-amt { flex:1; text-align:center; font-weight:700; }
     .bet-line .bl-res { min-width:64px; text-align:right; font-weight:800; color:var(--text-muted); }
     .bet-line .bl-res.win { color:#3ee08f; } .bet-line .bl-res.lose { color:#ff5470; }
-    .crash-btn-go { animation:pulse 1s infinite; }
-    @keyframes pulse { 0%,100% { filter:brightness(1); } 50% { filter:brightness(1.35); } }
+
+    /* узкая живая лента с аватарками */
+    .live-feed-wrapper { padding: 2px 12px 2px; }
+    .live-feed-title { margin-bottom: 4px; }
+    .live-feed-scroll { padding-bottom: 4px; }
+    .live-feed-scroll .live-card { flex-direction:row; align-items:center; text-align:left; gap:8px; min-width:0; padding:5px 12px 5px 6px; border-radius:14px; cursor:pointer; }
+    .ava { position:relative; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; flex:none; border-radius:50%; overflow:hidden; background:var(--c, #5b34a0); color:#fff; font-weight:800; font-size:13px; }
+    .ava img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+    .ava.xl { width:76px; height:76px; font-size:32px; border:2px solid rgba(255,255,255,0.3); }
+    .lc-body { display:flex; flex-direction:column; min-width:0; line-height:1.2; }
+    .lc-name { font-size:11px; font-weight:800; color:#fff; max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .lc-prize { font-size:11px; font-weight:700; color:var(--accent-yellow); white-space:nowrap; display:flex; align-items:center; gap:3px; }
+    .lc-prize .ico, .lc-prize .emo { width:13px; height:13px; font-size:12px; line-height:1; }
+    .bet-line { align-items:center; cursor:pointer; }
+    .bet-line .bl-name { display:flex; align-items:center; gap:8px; min-width:118px; max-width:118px; overflow:hidden; white-space:nowrap; }
+    .bet-line .bl-name .ava { width:26px; height:26px; font-size:11px; }
+    .bet-line .bl-name span.nm { overflow:hidden; text-overflow:ellipsis; }
+    /* профиль игрока */
+    .pl-head { display:flex; align-items:center; gap:14px; margin-bottom:14px; }
+    .pl-name { font-size:22px; font-weight:800; word-break:break-word; }
+    .pl-since { font-size:12px; color:var(--text-muted); margin-top:3px; }
+    .pl-card { border-radius:16px; padding:12px 14px; margin-bottom:10px; border:1px solid rgba(255,255,255,0.1); background:rgba(255,255,255,0.05); }
+    .pl-lab { font-size:12px; color:var(--text-muted); margin-bottom:4px; }
+    .pl-big { font-size:26px; font-weight:900; }
+    .pl-big.gold { color:#ffd25a; }
+    .pl-sub { font-size:12px; color:var(--text-muted); margin-top:2px; }
+    .pl-two { display:flex; gap:10px; } .pl-two .pl-card { flex:1; }
+    /* окно «Похвастаться» */
+    #share-preview { width:100%; border-radius:16px; display:block; margin:6px 0 12px; box-shadow:0 8px 28px rgba(0,0,0,0.5); }
+    .share-msg { min-height:18px; text-align:center; font-size:12px; color:var(--text-muted); margin-top:8px; }
+    .crash-btn-go { animation:crashpulse 1s infinite; }
+    @keyframes crashpulse { 0%,100% { filter:brightness(1); } 50% { filter:brightness(1.35); } }
   </style>
 </head>
 <body>
@@ -1360,6 +1390,20 @@
     </div>
   </div>
 
+  <div class="modal-overlay modal-center" id="player-modal" onclick="if(event.target===this)closePlayer()">
+    <div class="modal-content" style="max-height:88vh; overflow-y:auto;" id="player-body"></div>
+  </div>
+
+  <div class="modal-overlay modal-center" id="share-modal" onclick="if(event.target===this)closeShare()">
+    <div class="modal-content" style="max-height:92vh; overflow-y:auto;">
+      <h3 style="font-size:18px; font-weight:800;">Похвастаться</h3>
+      <canvas id="share-preview" width="540" height="540"></canvas>
+      <button class="play-btn" id="share-chat-btn" style="margin-top:0;" onclick="shareToChat()">📨 Отправить в чат</button>
+      <button class="play-btn deposit-mode" id="share-story-btn" onclick="shareToStory()">📖 Выложить в историю</button>
+      <div class="share-msg" id="share-msg"></div>
+    </div>
+  </div>
+
   <div class="modal-overlay modal-center" id="help-modal" onclick="if(event.target===this)closeHelp()">
     <div class="modal-content">
       <h3 id="help-title" style="font-size:18px; font-weight:800; margin-bottom:10px;"></h3>
@@ -1514,12 +1558,86 @@
     document.getElementById('ref-link-display').innerText = refLink;
 
     let lastWin = null;
-    function shareWin() {
+    function shareCaption() {
+      return `🎉 Я выиграл «${lastWin.title}» в Lucky Stars!\nЗаходи по моей ссылке — получишь приветственные билеты.\n18+, есть риск проигрыша`;
+    }
+    function botHandle() { const m = String(refLink || '').match(/t\.me\/([A-Za-z0-9_]+)/); return m ? '@' + m[1] : ''; }
+    const SHARE_PAL = { nft: ['#071a33', '#4a1f86', '#2fd0ff'], gift: ['#34093f', '#c02c74', '#ff8ad0'], stars: ['#1d0b55', '#c98a10', '#ffd25a'], rub: ['#05301c', '#139255', '#5cf0a0'], tickets: ['#33170a', '#c4561a', '#ffb070'] };
+    function loadImg(src) { return new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => res(null); i.src = src; }); }
+    async function drawShareCard(cv, w, h) {
+      cv.width = w; cv.height = h;
+      const ctx = cv.getContext('2d'), win = lastWin || {};
+      const pal = SHARE_PAL[win.is_nft ? 'nft' : (win.type || 'gift')] || SHARE_PAL.gift;
+      let seed = 7; for (const ch of String(win.title || 'x')) seed = (seed * 31 + ch.charCodeAt(0)) % 9973;
+      const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+      const g = ctx.createLinearGradient(0, 0, 0, h); g.addColorStop(0, pal[0]); g.addColorStop(1, pal[1]);
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      const cx = w / 2, cy = h * (h > w * 1.3 ? 0.46 : 0.5);
+      ctx.save(); ctx.translate(cx, cy);
+      for (let i = 0; i < 18; i++) { ctx.rotate(Math.PI / 9); ctx.fillStyle = 'rgba(255,255,255,0.07)'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-w * 0.09, -h); ctx.lineTo(w * 0.09, -h); ctx.fill(); }
+      ctx.restore();
+      const rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, w * 0.55); rg.addColorStop(0, pal[2] + 'aa'); rg.addColorStop(1, pal[2] + '00');
+      ctx.fillStyle = rg; ctx.fillRect(0, 0, w, h);
+      for (let i = 0; i < 46; i++) { const x = rnd() * w, y = rnd() * h, s = (0.006 + rnd() * 0.012) * w; ctx.save(); ctx.translate(x, y); ctx.rotate(rnd() * 6); ctx.fillStyle = ['#ffd25a', '#ff8ad0', '#7fd8ff', '#ffffff'][i % 4]; ctx.globalAlpha = 0.55; ctx.fillRect(-s, -s / 2, s * 2, s); ctx.restore(); }
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const fg = ctx.createLinearGradient(0, 0, w, 0); fg.addColorStop(0, '#ffe38a'); fg.addColorStop(1, '#ffb43a');
+      ctx.fillStyle = fg; ctx.font = `900 ${w * 0.085}px Arial, sans-serif`; ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = w * 0.02;
+      ctx.fillText('LUCKY STARS', cx, h * (h > w * 1.3 ? 0.12 : 0.11));
+      ctx.fillStyle = '#ffffff'; ctx.font = `700 ${w * 0.045}px Arial, sans-serif`;
+      ctx.fillText('Я ВЫИГРАЛ', cx, h * (h > w * 1.3 ? 0.19 : 0.2));
+      const size = w * (h > w * 1.3 ? 0.56 : 0.42);
+      const im = imgOf(win) ? await loadImg(imgOf(win)) : null;
+      ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = w * 0.04;
+      if (im) { const k = Math.min(size / im.width, size / im.height); ctx.drawImage(im, cx - im.width * k / 2, cy - im.height * k / 2, im.width * k, im.height * k); }
+      else { ctx.font = `${size * 0.8}px "Apple Color Emoji","Noto Color Emoji","Segoe UI Emoji",sans-serif`; ctx.fillStyle = '#fff'; ctx.fillText(win.icon && !/^[a-z-]+$/i.test(win.icon) ? win.icon : '🎁', cx, cy); }
+      ctx.shadowBlur = w * 0.025; ctx.fillStyle = '#ffffff'; ctx.font = `900 ${w * 0.075}px Arial, sans-serif`;
+      ctx.fillText(String(win.title || 'Приз'), cx, h * (h > w * 1.3 ? 0.76 : 0.79), w * 0.9);
+      ctx.shadowBlur = 0;
+      const py = h * (h > w * 1.3 ? 0.88 : 0.9), pw = w * 0.78, ph = w * 0.1;
+      ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.beginPath(); ctx.roundRect ? ctx.roundRect(cx - pw / 2, py - ph / 2, pw, ph, ph / 2) : ctx.rect(cx - pw / 2, py - ph / 2, pw, ph); ctx.fill();
+      ctx.fillStyle = '#ffe38a'; ctx.font = `800 ${w * 0.04}px Arial, sans-serif`;
+      ctx.fillText('Играй и выигрывай ' + botHandle(), cx, py, pw * 0.94);
+      ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = `600 ${w * 0.025}px Arial, sans-serif`; ctx.fillText('18+ · есть риск проигрыша', cx, h * 0.965);
+    }
+    function setShareMsg(t, err) { const el = document.getElementById('share-msg'); el.innerText = t || ''; el.style.color = err ? '#ff8a9b' : ''; }
+    async function shareWin() {
       if (!lastWin) return;
-      const text = `🎉 Я выиграл «${lastWin.title}» в Lucky Stars! Заходи по моей ссылке — получишь приветственные билеты. Есть риск проигрыша, 18+`;
-      const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent(text)}`;
-      if (tg && tg.openTelegramLink) tg.openTelegramLink(shareUrl);
-      else window.open(shareUrl, '_blank');
+      setShareMsg(''); document.getElementById('share-modal').style.display = 'flex';
+      await drawShareCard(document.getElementById('share-preview'), 540, 540);
+    }
+    function closeShare() { document.getElementById('share-modal').style.display = 'none'; }
+    async function shareUpload(w, h) {
+      const cv = document.createElement('canvas'); await drawShareCard(cv, w, h);
+      const res = await fetch(`${API_URL}/api/share/upload`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: userId, image: cv.toDataURL('image/jpeg', 0.88) }) });
+      const d = await res.json(); if (!res.ok) throw new Error(d.detail || 'Не удалось подготовить картинку');
+      return d;
+    }
+    async function shareToChat() {
+      if (!lastWin) return;
+      setShareMsg('Готовим картинку…');
+      try {
+        const up = await shareUpload(1080, 1080); let prep = null;
+        try {
+          const r = await fetch(`${API_URL}/api/share/prepare`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: userId, share_id: up.id, caption: shareCaption(), button_url: refLink }) });
+          if (r.ok) prep = await r.json();
+        } catch (e) {}
+        if (prep && tg && tg.shareMessage) { tg.shareMessage(prep.prepared_id, (ok) => { if (ok) { setShareMsg('Отправлено!'); closeShare(); } }); setShareMsg(''); return; }
+        const url = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent(shareCaption())}`;
+        if (tg && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url, '_blank');
+        setShareMsg('');
+      } catch (e) { setShareMsg(e.message, true); }
+    }
+    async function shareToStory() {
+      if (!lastWin) return;
+      if (!tg || !tg.shareToStory) { setShareMsg('Обновите Telegram, чтобы выкладывать в историю', true); return; }
+      setShareMsg('Готовим историю…');
+      try {
+        const up = await shareUpload(1080, 1920);
+        const text = `🎉 Я выиграл «${lastWin.title}» в Lucky Stars!`;
+        try { tg.shareToStory(up.url, { text, widget_link: { url: refLink, name: 'Играть в Lucky Stars' } }); }
+        catch (e) { tg.shareToStory(up.url, { text }); }
+        setShareMsg('');
+      } catch (e) { setShareMsg(e.message, true); }
     }
 
     async function redeemPromo() {
@@ -1684,23 +1802,48 @@
       requestAnimationFrame(() => slider.classList.remove('dragging'));
     });
 
+    function avaHTML(photo, name, cls = '') {
+      const nm = String(name || '?').trim() || '?';
+      let hue = 0; for (const ch of nm) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
+      const letter = escHtml(Array.from(nm)[0] || '?').toUpperCase();
+      const img = photo ? `<img src="${escHtml(photo)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : '';
+      return `<span class="ava ${cls}" style="--c:hsl(${hue},55%,42%)">${letter}${img}</span>`;
+    }
     async function loadLiveFeed() {
       try {
         const res = await fetch(`${API_URL}/api/live-feed`);
         if (res.ok) {
           const drops = await res.json();
           const box = document.getElementById('live-feed-box');
-          const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
           box.innerHTML = drops.length ? drops.map(d => `
-            <div class="live-card">
-              <div class="live-card-icon">${iconOrEmoji(d.icon || '⭐')}</div>
-              <div class="live-card-title">${escHtml(d.title)}</div>
-              <div class="live-card-user">${esc(d.user)}</div>
+            <div class="live-card" onclick="openPlayer(${d.uid || 0})">
+              ${avaHTML(d.photo, d.name)}
+              <div class="lc-body"><div class="lc-name">${escHtml(d.name || d.user)}</div><div class="lc-prize">${iconOrEmoji(d.icon || '⭐')}<span>${escHtml(d.title)}</span></div></div>
             </div>
-          `).join('') : `<div style="color:#9d94b8;font-size:12px;padding:10px 4px;">Здесь появятся выигрыши игроков. Стань первым! ⭐</div>`;
+          `).join('') : `<div style="color:#9d94b8;font-size:12px;padding:6px 4px;">Здесь появятся выигрыши игроков. Стань первым! ⭐</div>`;
         }
       } catch (e) {}
     }
+    const fmtInt = (x) => Math.round(x).toLocaleString('ru-RU');
+    async function openPlayer(uid) {
+      if (!uid) return;
+      const modal = document.getElementById('player-modal'), body = document.getElementById('player-body');
+      body.innerHTML = '<div class="inv-empty">Загрузка…</div>'; modal.style.display = 'flex';
+      try {
+        const res = await fetch(`${API_URL}/api/player/${uid}`);
+        const p = await res.json();
+        if (!res.ok) throw new Error(p.detail || 'Ошибка');
+        const since = p.since ? new Date(p.since).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+        body.innerHTML = `
+          <div class="pl-head">${avaHTML(p.photo, p.name, 'xl')}<div><div class="pl-name">${escHtml(p.name)}</div><div class="pl-since">${since ? 'в Lucky Stars с ' + since : ''}</div></div></div>
+          <div class="pl-card"><div class="pl-lab">🏆 Лучший выигрыш</div>${p.best ? `<div class="pl-big gold">${fmtInt(p.best.amount)} ₽</div><div class="pl-sub">${escHtml(p.best.title)}</div>` : '<div class="pl-sub">Пока нет</div>'}</div>
+          <div class="pl-card"><div class="pl-lab">📈 Оборот</div><div class="pl-big">${fmtInt(p.turnover30)} ₽</div><div class="pl-sub">за 30 дней</div></div>
+          <div class="pl-card"><div class="pl-lab">🎮 Любимая игра</div>${p.favorite ? `<div class="pl-big">${escHtml(p.favorite.game)}</div><div class="pl-sub">${p.favorite.pct} % ставок</div>` : '<div class="pl-sub">Пока нет</div>'}</div>
+          <div class="pl-two"><div class="pl-card"><div class="pl-lab">Игр сыграно</div><div class="pl-big">${fmtInt(p.games)}</div></div><div class="pl-card"><div class="pl-lab">Выигрышей</div><div class="pl-big">${fmtInt(p.wins)}</div></div></div>
+          <button class="play-btn" style="margin-top:4px;" onclick="closePlayer()">Закрыть</button>`;
+      } catch (e) { body.innerHTML = `<div class="inv-empty">${escHtml(e.message)}</div><button class="play-btn" onclick="closePlayer()">Закрыть</button>`; }
+    }
+    function closePlayer() { document.getElementById('player-modal').style.display = 'none'; }
     setInterval(loadLiveFeed, 7000);
     loadLiveFeed();
 
@@ -1781,16 +1924,13 @@
       const box = document.getElementById('tasks-box'), d = tasksData;
       if (!d) return;
       let html = '';
-      if (!d.unlocked) {
-        html += `<div class="card edge-teal"><div class="task-lock">🔒 Задания засчитываются при пополнении от ${d.need} ₽ за последние 7 дней<br>Сейчас: ${Math.round(d.deposited)} ₽</div><button class="play-btn" style="margin-top:0;" onclick="openDepositModal()">Пополнить</button></div>`;
-      }
       html += d.tasks.map(t => `
         <div class="card edge-teal"><div class="task-row ${t.done ? 'done' : ''}">
           <div class="task-info"><span class="emo">${t.icon}</span>
             <div><div class="task-name">${escHtml(t.title)}</div><div class="task-prize">+${d.reward} ₽</div></div></div>
           <div class="task-btns">${t.done ? '<span style="font-size:22px;">✅</span>' : `
-            <button class="task-btn" ${d.unlocked ? '' : 'disabled'} onclick="taskOpen('${t.id}', '${t.url}', '${t.kind}')">Открыть</button>
-            <button class="task-btn" ${d.unlocked ? '' : 'disabled'} onclick="taskClaim('${t.id}')">Проверить</button>`}</div>
+            <button class="task-btn" onclick="taskOpen('${t.id}', '${t.url}', '${t.kind}')">Открыть</button>
+            <button class="task-btn" onclick="taskClaim('${t.id}')">Проверить</button>`}</div>
         </div></div>`).join('');
       box.innerHTML = html;
       fitSliderHeight();
@@ -1806,6 +1946,7 @@
       try {
         const res = await fetch(`${API_URL}/api/tasks/claim`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user_id: userId, task_id: id }) });
         const d = await res.json();
+        if (res.status === 403) { if (confirm('Чтобы получить награду, нужен депозит от 100 ₽ за последние 7 дней.\nПополнить сейчас?')) openDepositModal(); return; }
         if (!res.ok) { alert(d.detail || 'Не удалось проверить'); return; }
         balance = d.balance; paintBalance();
         alert(`🎉 Задание выполнено! +${d.reward} ₽`);
@@ -2995,7 +3136,7 @@
       if (!prev || prev.round !== s.round) { gameNote('crash-note', ''); CR.mineSeen = null; }
       $('crash-hist').innerHTML = s.history.map(m => `<span class="pill ${m >= 2 ? 'win' : 'lose'}">${fmtM(m)}</span>`).join('');
       $('crash-bets-title').innerText = `Ставки · ${s.bets_total} · на кону ${fmtR(s.pool)}`;
-      $('crash-bets').innerHTML = s.bets.length ? s.bets.map(b => `<div class="bet-line"><span class="bl-name">${escHtml(b.name)}</span><span class="bl-amt">${b.kind === 'gift' && b.gift ? iconOrEmoji(b.gift.icon || '🎁') + ' ' + escHtml(b.gift.name) : fmtR(b.amount)}</span><span class="bl-res ${b.status === 'won' ? 'win' : b.status === 'lost' ? 'lose' : ''}">${b.status === 'won' ? fmtM(b.mult) : b.status === 'lost' ? '✕' : 'играет'}</span></div>`).join('') : '<div class="inv-empty">Пока никто не поставил</div>';
+      $('crash-bets').innerHTML = s.bets.length ? s.bets.map(b => `<div class="bet-line" onclick="openPlayer(${b.uid})"><span class="bl-name">${avaHTML(b.photo, b.name)}<span class="nm">${escHtml(b.name)}</span></span><span class="bl-amt">${b.kind === 'gift' && b.gift ? iconOrEmoji(b.gift.icon || '🎁') + ' ' + escHtml(b.gift.name) : fmtR(b.amount)}</span><span class="bl-res ${b.status === 'won' ? 'win' : b.status === 'lost' ? 'lose' : ''}">${b.status === 'won' ? fmtM(b.mult) : b.status === 'lost' ? '✕' : 'играет'}</span></div>`).join('') : '<div class="inv-empty">Пока никто не поставил</div>';
       const m = s.mine;
       if (m && m.status !== 'active' && CR.mineSeen !== m.status) {
         if (CR.mineSeen === 'active' || CR.mineSeen === null && prev && prev.mine) {
