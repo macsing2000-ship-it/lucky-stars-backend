@@ -1674,7 +1674,7 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
                         profile_check_ok = True
                 except Exception as gift_error:
                     logger.warning(f"Проверка подарков реферала {user_id}: {gift_error}")
-                is_premium = bool(tg_u and tg_u.get("is_premium"))
+                is_premium = bool(tg_u.get("is_premium")) if tg_u and "is_premium" in tg_u else bool(user_data.get("is_premium"))
                 if profile_check_ok or is_premium:
                     await asyncio.to_thread(database.save_referral_profile_check, user_id, has_photo, gift_count, is_premium)
                     if has_photo or gift_count > 0 or is_premium:
