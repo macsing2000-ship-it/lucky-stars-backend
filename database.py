@@ -312,8 +312,8 @@ def get_or_create_user(user_id: int, username: str = "", referrer_id: int = None
                         actual_ref = referrer_id
                         cursor.execute("UPDATE users SET ref_count = ref_count + 1 WHERE user_id = %s", (referrer_id,))
 
-                # Реферальный билет начисляется после активности и автоматической проверки профиля.
-                start_tickets = WELCOME_TICKETS
+                # Бонус приглашённому сохраняется; билет пригласившему начисляется после проверки.
+                start_tickets = WELCOME_TICKETS + (REF_INVITEE_TICKETS if actual_ref else 0)
                 cursor.execute(
                     "INSERT INTO users (user_id, username, balance, tickets, referrer_id) VALUES (%s, %s, 0.0, %s, %s)",
                     (user_id, clean_user, start_tickets, actual_ref)
