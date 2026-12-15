@@ -971,28 +971,164 @@ async def setup_bot_profile():
 
 # ----------------- АДМИН-ПАНЕЛЬ И КОМАНДЫ -----------------
 
+ADMIN_PENDING_ACTION = {}
+
+
+def admin_panel_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"), InlineKeyboardButton(text="🔍 Пользователь", callback_data="adm:user")],
+        [InlineKeyboardButton(text="➕ Начислить ₽", callback_data="adm:give"), InlineKeyboardButton(text="➖ Списать ₽", callback_data="adm:take")],
+        [InlineKeyboardButton(text="✏️ Установить баланс", callback_data="adm:setbalance"), InlineKeyboardButton(text="🎟 Выдать билеты", callback_data="adm:tickets")],
+        [InlineKeyboardButton(text="🎁 Создать промокод", callback_data="adm:promo_add"), InlineKeyboardButton(text="📋 Список промокодов", callback_data="adm:promo_list")],
+        [InlineKeyboardButton(text="🚫 Отключить промокод", callback_data="adm:promo_off")],
+        [InlineKeyboardButton(text="🧪 Тест StarsFlow", callback_data="adm:testwin"), InlineKeyboardButton(text="↩️ Вернуть заявку", callback_data="adm:unstuck")],
+        [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"), InlineKeyboardButton(text="⏰ Тест напоминания", callback_data="adm:remindtest")],
+        [InlineKeyboardButton(text="🎁 Проверка подарков", callback_data="adm:gifts")],
+        [InlineKeyboardButton(text="🛠 Включить / выключить техперерыв", callback_data="adm:maintenance")],
+        [InlineKeyboardButton(text="🔄 Обновить панель", callback_data="adm:home")],
+    ])
+
+
 @dp.message(Command("admin"))
 async def admin_panel(message: types.Message):
     if not is_admin(message.from_user.id):
         return
-
-    text = (
-        "👑 <b>Панель администратора Lucky Stars</b>\n\n"
-        "Доступные команды:\n"
-        "📊 <code>/stats</code> — статистика проекта\n"
-        "🔍 <code>/user @username</code> или <code>/user id</code> — инфо о пользователе\n"
-        "➕ <code>/give @username сумма</code> — начислить баланс\n"
-        "➖ <code>/take @username сумма</code> — списать баланс\n"
-        "✏️ <code>/setbalance @username сумма</code> — установить точный баланс\n"
-        "🎟 <code>/tickets @username количество</code> — выдать билеты\n"
-        "🎁 <code>/promo_add КОД билеты рубли [лимит] [дней]</code> — создать промокод\n"
-        "📋 <code>/promo_list</code> — список промокодов, <code>/promo_off КОД</code> — отключить\n"
-        "🧪 <code>/testwin количество</code> — прямой тест StarsFlow\n"
-        "↩️ <code>/unstuck номер</code> — вернуть зависшую заявку в очередь\n\n"
-        "📢 <code>/broadcast</code> — рассылка всем игрокам (текст или фото)\n"
-        "⏰ <code>/remindtest</code> — посмотреть ежедневное напоминание"
+    state = await asyncio.to_thread(database.get_maintenance_state)
+    status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
+    await message.answer(
+        "👑 <b>Панель администратора Lucky Stars</b>\n"
+        f"Технический перерыв: <b>{status}</b>\n\n"
+        "Выбери действие. Для операций с пользователем или промокодом бот попросит параметры отдельным сообщением.",
+        parse_mode="HTML", reply_markup=admin_panel_keyboard()
     )
-    await message.answer(text, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def admin_panel_callback(callback: CallbackQuery):
+    admin_id = callback.from_user.id
+    if not is_admin(admin_id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    await callback.answer()
+    if action in {"home"}:
+        state = await asyncio.to_thread(database.get_maintenance_state)
+        status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
+        await callback.message.edit_text(f"👑 <b>Панель администратора Lucky Stars</b>\nТехнический перерыв: <b>{status}</b>\n\nВыбери действие.", parse_mode="HTML", reply_markup=admin_panel_keyboard())
+        return
+    if action == "stats":
+        stats = await asyncio.to_thread(database.get_stats)
+        text = ("📊 <b>Статистика Lucky Stars</b>\n\n"
+                f"👥 Пользователей: <b>{stats['total_users']}</b>\n"
+                f"🎲 Игр: <b>{stats['total_games']}</b>\n"
+                f"💸 Оборот: <b>{stats['total_turnover']} ₽</b>\n"
+                f"🏆 Побед: <b>{stats['total_wins']}</b>\n"
+                f"🎟 Билетов выдано: <b>{stats.get('total_tickets', 0)}</b>")
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=admin_panel_keyboard())
+        return
+    if action == "promo_list":
+        rows = await asyncio.to_thread(database.list_promos)
+        lines = [f"{'🟢' if r['active'] else '⚪'} <code>{h(r['code'])}</code> — {r['tickets']} 🎟 + {r['rub']:g} ₽; {r['used']}/{r['max_uses'] or '∞'}" for r in rows]
+        await callback.message.answer("🎁 <b>Промокоды</b>\n\n" + ("\n".join(lines) if lines else "Промокодов пока нет."), parse_mode="HTML")
+        return
+    if action == "maintenance":
+        current = await asyncio.to_thread(database.get_maintenance_state)
+        new_state = await asyncio.to_thread(database.set_maintenance_state, not current.get("enabled"), current.get("message"))
+        await callback.message.answer("🛠 Технический перерыв включён." if new_state['enabled'] else "✅ Технический перерыв выключен.", reply_markup=admin_panel_keyboard())
+        return
+    if action == "broadcast":
+        BROADCAST_PENDING.pop(admin_id, None)
+        BROADCAST_WAIT.add(admin_id)
+        await callback.message.answer("📢 Отправь следующим сообщением текст или фото для рассылки. Для отмены — /cancel.")
+        return
+    if action == "remindtest":
+        kb = open_app_keyboard("🎁 Забрать бонус")
+        await callback.message.answer(reminder_text(5, True), parse_mode="HTML", reply_markup=kb)
+        await callback.message.answer(reminder_text(0, False), parse_mode="HTML", reply_markup=kb)
+        return
+    if action == "gifts":
+        try:
+            mapping = await resolve_tg_gift_ids(force=True)
+            lines = [f"{'✅' if key in mapping else '❌'} {h(name)} — {h(mapping.get(key, 'не найден'))}" for key, (name, icon, stars) in GIFT_CATALOG.items()]
+            await callback.message.answer("🎁 <b>Проверка Telegram-подарков</b>\n" + "\n".join(lines), parse_mode="HTML")
+        except Exception as e:
+            await callback.message.answer(f"Не удалось проверить подарки: {h(str(e))}")
+        return
+    prompts = {
+        "user": "Отправь Telegram @username или числовой ID пользователя.",
+        "give": "Отправь: @username сумма (например: @ivan 50).",
+        "take": "Отправь: @username сумма (например: @ivan 10).",
+        "setbalance": "Отправь: @username новый_баланс.",
+        "tickets": "Отправь: @username количество_билетов.",
+        "promo_add": "Отправь: КОД билеты рубли [лимит] [дней].",
+        "promo_off": "Отправь код промокода, который нужно отключить.",
+        "testwin": "Отправь количество Stars для теста (например 50).",
+        "unstuck": "Отправь номер зависшей заявки.",
+    }
+    if action in prompts:
+        ADMIN_PENDING_ACTION[admin_id] = action
+        await callback.message.answer("✏️ " + prompts[action] + "\n\nДля отмены отправь /cancel.")
+
+
+@dp.message(lambda message: message.from_user is not None and message.from_user.id in ADMIN_PENDING_ACTION)
+async def admin_pending_input(message: types.Message):
+    admin_id = message.from_user.id
+    if not is_admin(admin_id):
+        ADMIN_PENDING_ACTION.pop(admin_id, None)
+        return
+    if (message.text or "").strip() == "/cancel":
+        ADMIN_PENDING_ACTION.pop(admin_id, None)
+        await message.answer("Действие отменено.", reply_markup=admin_panel_keyboard())
+        return
+    action = ADMIN_PENDING_ACTION.pop(admin_id)
+    parts = (message.text or "").split()
+    try:
+        if action in {"user", "give", "take", "setbalance", "tickets"}:
+            if not parts:
+                raise ValueError("Не указан пользователь")
+            target = resolve_target_user(admin_id, message.from_user.username, parts[0])
+            if not target:
+                raise ValueError("Пользователь не найден")
+            if action == "user":
+                await message.answer(f"👤 <b>Пользователь</b>\nID: <code>{target['user_id']}</code>\nИмя: <b>{h(target['username'])}</b>\nБаланс: <b>{target['balance']:.2f} ₽</b>\nБилеты: <b>{target['tickets']}</b>\nРефералов: <b>{target.get('ref_count', 0)}</b>", parse_mode="HTML")
+            elif len(parts) < 2:
+                raise ValueError("Укажи ещё сумму или количество")
+            elif action == "tickets":
+                count = int(parts[1]); database.add_user_tickets(target['user_id'], count)
+                await message.answer(f"🎟 Выдано {count} билетов пользователю {h(target['username'])}.", parse_mode="HTML")
+            else:
+                amount = float(parts[1].replace(',', '.'))
+                if amount < 0: raise ValueError("Сумма не может быть отрицательной")
+                if action == "give": database.update_user_balance(target['user_id'], amount)
+                elif action == "take": database.update_user_balance(target['user_id'], -amount)
+                else: database.set_user_balance(target['user_id'], amount)
+                updated = resolve_target_user(admin_id, message.from_user.username, str(target['user_id']))
+                await message.answer(f"✅ Баланс {h(target['username'])}: <b>{updated['balance']:.2f} ₽</b>.", parse_mode="HTML")
+        elif action == "promo_add":
+            if len(parts) < 3: raise ValueError("Формат: КОД билеты рубли [лимит] [дней]")
+            code=parts[0].upper(); tickets=int(parts[1]); rub=float(parts[2].replace(',', '.'))
+            max_uses=int(parts[3]) if len(parts)>3 else 0; days=int(parts[4]) if len(parts)>4 else None
+            if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code) or min(tickets, rub, max_uses) < 0: raise ValueError("Некорректные параметры промокода")
+            database.create_promo(code, tickets, rub, max_uses, days)
+            await message.answer(f"✅ Промокод <code>{h(code)}</code> создан.", parse_mode="HTML")
+        elif action == "promo_off":
+            if not parts: raise ValueError("Укажи код")
+            ok=database.set_promo_active(parts[0], False)
+            await message.answer("✅ Промокод отключён." if ok else "Промокод не найден.")
+        elif action == "testwin":
+            amount=int(parts[0]) if parts else 50
+            if amount <= 0 or amount > 10000: raise ValueError("Количество должно быть от 1 до 10000")
+            username=message.from_user.username or message.from_user.first_name
+            await message.answer(f"⏳ Тест StarsFlow: {amount} ⭐ для @{username}...")
+            success, details, uncertain = await send_stars_via_starsflow(username, amount)
+            await message.answer(("✅ Успех\n" if success else "❌ Не удалось\n") + h(str(details)), parse_mode="HTML")
+        elif action == "unstuck":
+            if not parts or not parts[0].isdigit(): raise ValueError("Нужен числовой номер заявки")
+            database.release_request("payout_requests", int(parts[0]))
+            await message.answer(f"↩️ Заявка #{parts[0]} возвращена в очередь.")
+    except Exception as e:
+        await message.answer(f"❌ {h(str(e))}", parse_mode="HTML")
+    await message.answer("👑 Панель администратора", reply_markup=admin_panel_keyboard())
 
 @dp.message(Command("testwin"))
 async def test_win_handler(message: types.Message):
@@ -1531,6 +1667,40 @@ async def unmute_handler(message: types.Message):
     await asyncio.to_thread(database.set_notify_daily, message.from_user.id, True)
     await message.answer("🔔 Напоминания о ежедневном бонусе включены.")
 
+@dp.message(Command("maintenance"))
+@dp.message(Command("tech_on"))
+@dp.message(Command("tech_off"))
+async def maintenance_handler(message: types.Message, command: CommandObject):
+    """Включает/выключает техперерыв во всём Mini App и блокирует изменяющие API-запросы."""
+    if not is_admin(message.from_user.id):
+        return
+    args = (command.args or "").strip()
+    invoked = (message.text or "").split()[0].split("@", 1)[0].lower()
+    parts = args.split(maxsplit=1)
+    mode = ("on" if invoked == "/tech_on" else "off" if invoked == "/tech_off" else (parts[0].lower() if parts else "toggle"))
+    current = await asyncio.to_thread(database.get_maintenance_state)
+    if mode in ("off", "выкл", "выключить", "0"):
+        state = await asyncio.to_thread(database.set_maintenance_state, False, current.get("message"))
+        await message.answer("✅ Технический перерыв выключен. Lucky Stars снова доступен игрокам.")
+        return
+    if mode not in ("on", "вкл", "включить", "1", "toggle"):
+        await message.answer("Использование: /maintenance on [сообщение] или /maintenance off")
+        return
+    enabled = True if mode != "toggle" else not current["enabled"]
+    custom_message = parts[1] if len(parts) > 1 else current.get("message")
+    state = await asyncio.to_thread(database.set_maintenance_state, enabled, custom_message)
+    if enabled:
+        await message.answer(
+            "🛠️ <b>Технический перерыв включён.</b>\n"
+            "Игроки увидят заставку, а игровые и финансовые операции будут временно заблокированы.\n\n"
+            f"Сообщение: {h(state['message'])}\n\n"
+            "Выключить: /tech_off или /maintenance off",
+            parse_mode="HTML"
+        )
+    else:
+        await message.answer("✅ Технический перерыв выключен. Lucky Stars снова доступен игрокам.")
+
+
 @dp.my_chat_member()
 async def on_my_chat_member(event: ChatMemberUpdated):
     """Запоминаем, кто заблокировал бота или вернулся, чтобы рассылки не шли в пустоту."""
@@ -1589,6 +1759,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def maintenance_guard(request: Request, call_next):
+    """При техперерыве блокируем все изменяющие API-запросы, кроме heartbeat и служебных методов."""
+    path = request.url.path
+    if request.method == "POST" and path.startswith("/api/") and path not in (
+        "/api/ping", "/api/fair/client-seed", "/api/fair/rotate", "/api/cron/daily"
+    ):
+        # Администраторы могут проверять приложение во время техперерыва.
+        tg_user = verify_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+        if tg_user and is_admin(int(tg_user.get("id", 0))):
+            return await call_next(request)
+        try:
+            state = await asyncio.to_thread(database.get_maintenance_state)
+        except Exception as e:
+            logger.error(f"Не удалось прочитать состояние техперерыва: {e}")
+            state = {"enabled": False}
+        if state.get("enabled"):
+            return JSONResponse(
+                status_code=503,
+                content={"maintenance": True, "detail": state.get("message") or "Технический перерыв"}
+            )
+    return await call_next(request)
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -1708,6 +1901,14 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
     except Exception as e:
         logger.error(f"Ошибка /api/user: {e}")
         raise HTTPException(status_code=500, detail="Ошибка сервера, попробуйте позже")
+
+
+@app.get("/api/maintenance")
+async def maintenance_status_api(x_telegram_init_data: str = Header(default="")):
+    state = await asyncio.to_thread(database.get_maintenance_state)
+    tg_user = verify_init_data(x_telegram_init_data)
+    admin = bool(tg_user and is_admin(int(tg_user.get("id", 0))))
+    return {**state, "is_admin": admin}
 
 
 @app.get("/api/referrals/{user_id}")
