@@ -1274,14 +1274,14 @@
       </div>
 
       <div class="ref-stats-grid">
-        <div class="ref-stat-card">
-          <div>Друзья</div>
+        <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;">
+          <div>Приглашено · нажми для списка</div>
           <div class="val" id="ref-count-val">0 чел.</div>
-        </div>
-        <div class="ref-stat-card">
-          <div>Заработано</div>
-          <div class="val" id="ref-earned-val">0.00 ₽</div>
-        </div>
+        </button>
+        <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;">
+          <div>Билеты выданы</div>
+          <div class="val" id="ref-approved-val">0 чел.</div>
+        </button>
       </div>
 
       <div class="card">
@@ -1305,6 +1305,16 @@
     <button class="tab-btn" id="tab-2" onclick="goToPage(2)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Магазин</span></button>
     <button class="tab-btn tint" id="tab-3" onclick="goToPage(3)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Профиль</span></button>
     <button class="tab-btn tint" id="tab-4" onclick="goToPage(4)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Задания</span></button>
+  </div>
+
+  <div class="modal-overlay modal-center" id="referrals-modal" onclick="if(event.target===this)closeReferralsDetails()">
+    <div class="modal-content" style="max-height:78vh;overflow:auto;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+        <h3 style="font-size:18px;font-weight:900;color:#fff;">Мои рефералы</h3>
+        <button onclick="closeReferralsDetails()" style="background:none;border:0;color:#aaa;font-size:24px;">✕</button>
+      </div>
+      <div id="referrals-list"><div class="inv-empty">Загрузка списка…</div></div>
+    </div>
   </div>
 
   <!-- Модалка пополнения -->
@@ -1731,6 +1741,42 @@
       }
     }
 
+    function closeReferralsDetails() {
+      document.getElementById('referrals-modal').style.display = 'none';
+    }
+
+    async function openReferralsDetails() {
+      const modal = document.getElementById('referrals-modal');
+      const list = document.getElementById('referrals-list');
+      modal.style.display = 'flex';
+      list.innerHTML = '<div class="inv-empty">Загрузка списка…</div>';
+      try {
+        const res = await fetch(`${API_URL}/api/referrals/${userId}`, {
+          headers: { 'X-Telegram-Init-Data': (tg && tg.initData) || '' }
+        });
+        if (!res.ok) throw new Error('Не удалось загрузить список');
+        const data = await res.json();
+        const referrals = data.referrals || [];
+        if (!referrals.length) {
+          list.innerHTML = '<div class="inv-empty">Пока никто не приглашён</div>';
+          return;
+        }
+        list.innerHTML = referrals.map(r => {
+          const approved = r.reward_status === 'approved';
+          const name = r.username ? '@' + String(r.username).replace(/^@/, '') : `Игрок ${r.user_id}`;
+          const status = approved
+            ? '<span style="color:#4ade80;font-weight:800;white-space:nowrap;">🎟 Билет выдан</span>'
+            : '<span style="color:#9ca3af;white-space:nowrap;">Билет не выдан</span>';
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,.08);">
+            <div style="min-width:0;font-weight:800;color:#fff;overflow-wrap:anywhere;">${escHtml(name)}</div>
+            <div style="font-size:11px;text-align:right;">${status}</div>
+          </div>`;
+        }).join('');
+      } catch (e) {
+        list.innerHTML = `<div class="inv-empty">${escHtml(e.message || 'Ошибка загрузки')}</div>`;
+      }
+    }
+
     const slider = document.getElementById('slider');
     let dragStartX = 0, dragStartY = 0, dragDx = 0, dragStartT = 0;
     let dragging = false, dragLocked = null;
@@ -1923,7 +1969,7 @@
           setTicketsView(tickets);
           
           document.getElementById('ref-count-val').innerText = (data.ref_count || 0) + ' чел.';
-          document.getElementById('ref-earned-val').innerText = (data.ref_earned || 0).toFixed(2) + ' ₽';
+          document.getElementById('ref-approved-val').innerText = (data.ref_approved_count || 0) + ' чел.';
 
           if (data.completed_tasks && data.completed_tasks.includes('sub_channel')) {
             const subBtn = document.getElementById('task-sub-btn');
