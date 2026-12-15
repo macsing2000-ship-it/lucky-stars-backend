@@ -1487,6 +1487,14 @@
     </div>
   </div>
 
+  <div id="maintenance-overlay" style="display:none;position:fixed;inset:0;z-index:99999;background:rgba(3,4,12,.97);align-items:center;justify-content:center;padding:28px;text-align:center;color:#fff;">
+    <div style="width:min(100%,420px);padding:30px 24px;border:1px solid rgba(161,60,240,.5);border-radius:24px;background:linear-gradient(160deg,#101020,#080812);box-shadow:0 20px 80px rgba(0,0,0,.55);">
+      <div style="font-size:56px;margin-bottom:12px;">🛠️</div>
+      <div style="font-size:23px;font-weight:900;margin-bottom:12px;">Технический перерыв</div>
+      <div id="maintenance-message" style="font-size:14px;line-height:1.6;color:#c5bfd8;">В Lucky Stars проводятся технические работы. Попробуйте зайти немного позже.</div>
+      <div style="font-size:11px;color:#7f7897;margin-top:22px;">Ваш баланс и билеты сохранены.</div>
+    </div>
+  </div>
   <script>
     const API_URL = "https://lucky-stars-backend.onrender.com";
 
@@ -1953,6 +1961,31 @@
       el.innerText = `🎁 Бонус к пополнению: +${pc(fb.pct)}%` + (fb.first ? ` (на первое, дальше +${pc(fb.next)}%)` : '');
       el.style.display = 'block';
     }
+
+    function renderMaintenance(state) {
+      const overlay = document.getElementById('maintenance-overlay');
+      if (!overlay) return;
+      if (state && state.enabled && !state.is_admin) {
+        const msg = document.getElementById('maintenance-message');
+        if (msg) msg.textContent = state.message || 'В Lucky Stars проводятся технические работы. Попробуйте зайти немного позже.';
+        overlay.style.display = 'flex';
+        document.body.style.overflow = 'hidden';
+      } else {
+        overlay.style.display = 'none';
+        document.body.style.overflow = '';
+      }
+    }
+
+    async function refreshMaintenanceStatus() {
+      try {
+        const res = await fetch(`${API_URL}/api/maintenance`, {
+          headers: { 'X-Telegram-Init-Data': (tg && tg.initData) || '' }
+        });
+        if (res.ok) renderMaintenance(await res.json());
+      } catch (_) {}
+    }
+    refreshMaintenanceStatus();
+    setInterval(refreshMaintenanceStatus, 15000);
 
     async function loadUserProfile(retries = 6) {
       const ctrl = new AbortController();
