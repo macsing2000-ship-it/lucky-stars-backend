@@ -658,6 +658,37 @@ def get_referral_details(referrer_id: int, limit: int = 100) -> list:
     return rows
 
 
+def get_maintenance_state() -> dict:
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'maintenance_enabled'")
+            enabled_row = cursor.fetchone()
+            cursor.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'maintenance_message'")
+            message_row = cursor.fetchone()
+            return {
+                "enabled": bool(enabled_row and str(enabled_row["setting_value"]).lower() in ("1", "true", "yes", "on")),
+                "message": message_row["setting_value"] if message_row else "В Lucky Stars проводится техническое обслуживание. Попробуйте зайти немного позже."
+            }
+
+
+def set_maintenance_state(enabled: bool, message: str = None) -> dict:
+    message = (message or "").strip()[:500] or "В Lucky Stars проводится техническое обслуживание. Попробуйте зайти немного позже."
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO app_settings (setting_key, setting_value, updated_at)
+                VALUES ('maintenance_enabled', %s, NOW())
+                ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+            """, ("true" if enabled else "false",))
+            cursor.execute("""
+                INSERT INTO app_settings (setting_key, setting_value, updated_at)
+                VALUES ('maintenance_message', %s, NOW())
+                ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
+            """, (message,))
+            conn.commit()
+    return {"enabled": bool(enabled), "message": message}
+
+
 def count_approved_referrals(user_id: int) -> int:
     with get_connection() as conn:
         with conn.cursor() as cursor:
