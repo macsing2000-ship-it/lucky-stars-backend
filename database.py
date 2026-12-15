@@ -11,9 +11,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 # ---- Бонусы для привлечения игроков (всё настраивается через переменные окружения) ----
 WELCOME_TICKETS = int(os.getenv("WELCOME_TICKETS", "3"))              # билеты новому игроку сразу
 REF_TICKETS = int(os.getenv("REF_TICKETS", "1"))                      # билеты пригласившему за друга
-REF_INVITEE_TICKETS = int(os.getenv("REF_INVITEE_TICKETS", "0"))      # legacy: больше не начисляется автоматически
-REF_MIN_ACTIVE_DAYS = int(os.getenv("REF_MIN_ACTIVE_DAYS", "2"))
-REF_MIN_SPAN_DAYS = int(os.getenv("REF_MIN_SPAN_DAYS", "1"))
+REF_INVITEE_TICKETS = int(os.getenv("REF_INVITEE_TICKETS", "2"))      # доп. билеты приглашённому
 FIRST_DEPOSIT_BONUS_PCT = float(os.getenv("FIRST_DEPOSIT_BONUS_PCT", "0.10"))  # % от первого пополнения
 DEPOSIT_BONUS_PCT = float(os.getenv("DEPOSIT_BONUS_PCT", "0.05"))              # % от каждого следующего пополнения
 FIRST_DEPOSIT_BONUS_MIN = float(os.getenv("FIRST_DEPOSIT_BONUS_MIN", "0"))     # минимум бонуса, ₽
@@ -230,28 +228,6 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tg_level INTEGER;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_qualified BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS level_checked_at TIMESTAMP;")
-            # Отдельная квалификация рефералов для партнёрской программы (не смешиваем с NFT ref_qualified).
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_reward_status TEXT DEFAULT 'not_ready';")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_reward_qualified BOOLEAN DEFAULT FALSE;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_review_notified_at TIMESTAMP;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_rewarded_at TIMESTAMP;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_gifts_count INTEGER DEFAULT 0;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_gift_checked_at TIMESTAMP;")
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS app_settings (
-                    setting_key TEXT PRIMARY KEY,
-                    setting_value TEXT NOT NULL,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS referral_activity_days (
-                    user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-                    activity_day DATE NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (user_id, activity_day)
-                );
-            """)
 
             # Таблица открытий кейсов (для статистики и контроля реального RTP)
             cursor.execute("""
@@ -292,10 +268,11 @@ def get_or_create_user(user_id: int, username: str = "", referrer_id: int = None
                     cursor.execute("SELECT user_id FROM users WHERE user_id = %s", (referrer_id,))
                     if cursor.fetchone():
                         actual_ref = referrer_id
-                        cursor.execute("UPDATE users SET ref_count = ref_count + 1 WHERE user_id = %s", (referrer_id,))
+                        cursor.execute("UPDATE users SET tickets = tickets + %s, ref_count = ref_count + 1 WHERE user_id = %s", (REF_TICKETS, referrer_id))
 
-                # Реферальные билеты не выдаются при регистрации: только после активности и ручной проверки.
-                start_tickets = WELCOME_TICKETS
+                # Новичок получает приветственные билеты, а пришедший по реферальной ссылке — ещё и бонус приглашённого.
+                # Билеты тратятся только в магазине подарков (а вывод подарков закрыт условиями), так что фарм аккаунтов невыгоден.
+                start_tickets = WELCOME_TICKETS + (REF_INVITEE_TICKETS if actual_ref else 0)
                 cursor.execute(
                     "INSERT INTO users (user_id, username, balance, tickets, referrer_id) VALUES (%s, %s, 0.0, %s, %s)",
                     (user_id, clean_user, start_tickets, actual_ref)
@@ -357,7 +334,7 @@ def process_deposit_bonus(user_id: int, deposit_rub: float):
 def reward_referrer_on_bet(user_id: int, bet_cost: float, percent: float = 0.03):
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT referrer_id FROM users WHERE user_id = %s AND ref_reward_qualified = TRUE", (user_id,))
+            cursor.execute("SELECT referrer_id FROM users WHERE user_id = %s", (user_id,))
             row = cursor.fetchone()
             if row and row["referrer_id"]:
                 ref_id = row["referrer_id"]
@@ -525,209 +502,6 @@ def mark_app_opened(user_id: int):
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET app_opened_at = CURRENT_TIMESTAMP WHERE user_id = %s AND app_opened_at IS NULL", (user_id,))
             conn.commit()
-
-
-def check_referral_review_candidate(user_id: int):
-    """Кандидат на реферальную награду: минимум 2 активных дня с интервалом не менее 1 дня.
-    Наличие подарка проверяется отдельно через getUserGifts."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT u.user_id, u.username, u.referrer_id, u.created_at,
-                       u.ref_reward_status, u.ref_gift_checked_at,
-                       COUNT(a.activity_day) AS active_days,
-                       MIN(a.created_at) AS first_active_at,
-                       MAX(a.created_at) AS last_active_at,
-                       FLOOR(EXTRACT(EPOCH FROM (NOW() - u.created_at)) / 86400)::int AS app_age_days
-                FROM users u
-                LEFT JOIN referral_activity_days a ON a.user_id = u.user_id
-                WHERE u.user_id = %s AND u.referrer_id IS NOT NULL
-                  AND COALESCE(u.ref_reward_status, 'not_ready') NOT IN ('approved', 'rejected')
-                GROUP BY u.user_id, u.username, u.referrer_id, u.created_at,
-                         u.ref_reward_status, u.ref_gift_checked_at
-            """, (user_id,))
-            row = cursor.fetchone()
-            if not row:
-                return None
-            span_hours = ((row['last_active_at'] - row['first_active_at']).total_seconds() / 3600
-                          if row.get('first_active_at') and row.get('last_active_at') else 0)
-            if int(row['active_days'] or 0) < REF_MIN_ACTIVE_DAYS or span_hours < REF_MIN_SPAN_DAYS * 24:
-                return None
-            status = row.get('ref_reward_status') or 'not_ready'
-            if status == 'pending':
-                checked_at = row.get('ref_gift_checked_at')
-                if checked_at:
-                    cursor.execute("SELECT (%s < NOW() - INTERVAL '1 day') AS due", (checked_at,))
-                    if not cursor.fetchone()['due']:
-                        return None
-            else:
-                cursor.execute("""
-                    UPDATE users SET ref_reward_status = 'pending', ref_review_notified_at = NOW()
-                    WHERE user_id = %s AND COALESCE(ref_reward_status, 'not_ready') = 'not_ready'
-                    RETURNING user_id
-                """, (user_id,))
-                if not cursor.fetchone():
-                    return None
-            conn.commit()
-            result = dict(row)
-            result['span_hours'] = span_hours
-            return result
-
-
-def record_referral_activity(user_id: int):
-    """Учитывает не более одного дня активности в сутки по московскому времени."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO referral_activity_days (user_id, activity_day)
-                SELECT user_id, (NOW() AT TIME ZONE 'Europe/Moscow')::date
-                FROM users WHERE user_id = %s AND referrer_id IS NOT NULL
-                ON CONFLICT (user_id, activity_day) DO NOTHING
-            """, (user_id,))
-            conn.commit()
-    return check_referral_review_candidate(user_id)
-
-
-def save_referral_gift_check(user_id: int, gift_count: int):
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "UPDATE users SET ref_gifts_count = %s, ref_gift_checked_at = NOW() WHERE user_id = %s AND ref_reward_status = 'pending'",
-                (max(0, int(gift_count)), user_id)
-            )
-            conn.commit()
-
-
-def review_referral(user_id: int, approve: bool):
-    """Однократно подтверждает реферала и начисляет пригласившему ровно 1 билет."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT referrer_id, ref_reward_status FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
-            row = cursor.fetchone()
-            if not row or row['ref_reward_status'] != 'pending' or not row['referrer_id']:
-                return None
-            if approve:
-                cursor.execute("""
-                    UPDATE users SET ref_reward_status = 'approved', ref_reward_qualified = TRUE,
-                                     ref_rewarded_at = NOW()
-                    WHERE user_id = %s AND ref_reward_status = 'pending'
-                """, (user_id,))
-                cursor.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets", (REF_TICKETS, row['referrer_id']))
-                ref_row = cursor.fetchone()
-                conn.commit()
-                return {'approved': True, 'referrer_id': row['referrer_id'], 'tickets': int(ref_row['tickets']) if ref_row else None}
-            cursor.execute("UPDATE users SET ref_reward_status = 'rejected' WHERE user_id = %s AND ref_reward_status = 'pending'", (user_id,))
-            conn.commit()
-            return {'approved': False, 'referrer_id': row['referrer_id'], 'tickets': None}
-
-
-def get_referral_details(referrer_id: int, limit: int = 100) -> list:
-    """Возвращает список приглашённых и понятный статус выполнения условий."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT u.user_id, u.username, u.created_at,
-                       COALESCE(u.ref_reward_status, 'not_ready') AS reward_status,
-                       COALESCE(u.ref_gifts_count, 0) AS gifts_count,
-                       u.ref_rewarded_at,
-                       COUNT(a.activity_day) AS active_days,
-                       MIN(a.created_at) AS first_active_at,
-                       MAX(a.created_at) AS last_active_at
-                FROM users u
-                LEFT JOIN referral_activity_days a ON a.user_id = u.user_id
-                WHERE u.referrer_id = %s
-                GROUP BY u.user_id, u.username, u.created_at, u.ref_reward_status,
-                         u.ref_gifts_count, u.ref_rewarded_at
-                ORDER BY u.created_at DESC LIMIT %s
-            """, (referrer_id, limit))
-            rows = [dict(r) for r in cursor.fetchall()]
-    for row in rows:
-        row['active_days'] = int(row.get('active_days') or 0)
-        row['gifts_count'] = int(row.get('gifts_count') or 0)
-        row['span_hours'] = ((row['last_active_at'] - row['first_active_at']).total_seconds() / 3600
-                             if row.get('first_active_at') and row.get('last_active_at') else 0)
-    return rows
-
-
-def count_approved_referrals(user_id: int) -> int:
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT COUNT(*) AS n FROM users WHERE referrer_id = %s AND ref_reward_status = 'approved'", (user_id,))
-            return int(cursor.fetchone()['n'])
-
-
-def get_maintenance_state() -> dict:
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'maintenance_enabled'")
-            enabled_row = cursor.fetchone()
-            cursor.execute("SELECT setting_value FROM app_settings WHERE setting_key = 'maintenance_message'")
-            message_row = cursor.fetchone()
-            return {
-                'enabled': bool(enabled_row and str(enabled_row['setting_value']).lower() in ('1', 'true', 'yes', 'on')),
-                'message': message_row['setting_value'] if message_row else 'В Lucky Stars проводится техническое обслуживание. Попробуйте зайти немного позже.'
-            }
-
-
-def set_maintenance_state(enabled: bool, message: str = None) -> dict:
-    message = (message or '').strip()[:500] or 'В Lucky Stars проводится техническое обслуживание. Попробуйте зайти немного позже.'
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO app_settings (setting_key, setting_value, updated_at)
-                VALUES ('maintenance_enabled', %s, NOW())
-                ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
-            """, ('true' if enabled else 'false',))
-            cursor.execute("""
-                INSERT INTO app_settings (setting_key, setting_value, updated_at)
-                VALUES ('maintenance_message', %s, NOW())
-                ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = NOW()
-            """, (message,))
-            conn.commit()
-    return {'enabled': bool(enabled), 'message': message}
-
-
-def apply_stars_payment(charge_id: str, user_id: int, stars: int, rub_added: float):
-    """Идемпотентно зачисляет платёж, депозитный бонус и журнал в одной транзакции."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO stars_payments_done (charge_id, user_id, stars)
-                VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING charge_id
-            """, (charge_id, user_id, stars))
-            if not cursor.fetchone():
-                return False, 0.0, False
-            cursor.execute("""
-                UPDATE users SET has_deposited = TRUE
-                WHERE user_id = %s AND COALESCE(has_deposited, FALSE) = FALSE
-                RETURNING user_id
-            """, (user_id,))
-            first = cursor.fetchone() is not None
-            cursor.execute("UPDATE users SET total_deposited = COALESCE(total_deposited, 0) + %s WHERE user_id = %s", (rub_added, user_id))
-            cursor.execute("INSERT INTO deposit_log (user_id, amount_rub) VALUES (%s, %s)", (user_id, rub_added))
-            bonus = deposit_bonus_amount(rub_added, first)
-            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (rub_added + bonus, user_id))
-            if cursor.rowcount != 1:
-                raise RuntimeError(f'User {user_id} missing while applying Stars payment')
-            conn.commit()
-            return True, bonus, first
-
-
-def create_shop_order(user_id: int, username: str, gift_name: str, ticket_cost: int):
-    """Списание билетов и создание заказа — единая транзакция, чтобы билеты не терялись при сбое."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("UPDATE users SET tickets = tickets - %s WHERE user_id = %s AND tickets >= %s RETURNING tickets", (ticket_cost, user_id, ticket_cost))
-            spent = cursor.fetchone()
-            if not spent:
-                return None, None
-            cursor.execute("""
-                INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status)
-                VALUES (%s, %s, %s, %s, 'pending') RETURNING id
-            """, (user_id, username, gift_name, ticket_cost))
-            order = cursor.fetchone()
-            conn.commit()
-            return int(order['id']), int(spent['tickets'])
 
 
 # ===================== ЕЖЕДНЕВНЫЙ БОНУС =====================
