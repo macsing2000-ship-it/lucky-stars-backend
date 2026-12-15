@@ -389,12 +389,16 @@ def _pick_prize(case: dict, u: float = None) -> dict:
             return p
     return case["prizes"][-1]
 
+# Реферальный процент со ставок. ДОЛЖЕН быть меньше наценки (5%), иначе игроку выгодно
+# завести второй аккаунт по своей же ссылке и играть «в плюс». Было 10%.
+REF_PERCENT = float(os.getenv("REF_PERCENT", "0.03"))
+
 # Билет за проигрыш даём только если ставка не меньше этой суммы.
 # Без порога спин 50⭐/1% стоил ~1 ₽ и давал билет: 10 ₽ -> 10 билетов -> подарок на 15⭐ (~29 ₽).
 MIN_COST_FOR_TICKET = float(os.getenv("MIN_COST_FOR_TICKET", "10"))
 
 # Ежедневный бонус по дням серии: (билеты, рубли на баланс). После 7-го дня круг начинается заново.
-DAILY_REWARDS = [(1, 0.0), (0, 1.0), (1, 0.0), (0, 1.0), (1, 0.0), (0, 2.0), (2, 3.0)]
+DAILY_REWARDS = [(1, 0.0), (0, 1.0), (1, 0.0), (0, 2.0), (2, 0.0), (0, 3.0), (3, 5.0)]
 
 # Цены подарков в билетах — ТОЛЬКО на сервере (клиенту цену не доверяем)
 SHOP_PRICES = {
@@ -551,43 +555,6 @@ async def send_stars_via_starsflow(recipient: str, amount: int) -> tuple:
     if status >= 500:
         return False, f"Код {status}: {response.text[:300]}", True
     return False, f"Код {status}: {response.text[:300]}", False
-
-
-# ----------------- РУЧНАЯ ПРОВЕРКА РЕФЕРАЛОВ -----------------
-
-@dp.callback_query(F.data.startswith("ref_review:"))
-async def handle_referral_review(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет прав администратора", show_alert=True)
-        return
-    try:
-        _, action, raw_user_id = callback.data.split(":", 2)
-        friend_id = int(raw_user_id)
-        if action not in ("approve", "reject"):
-            raise ValueError("bad action")
-    except Exception:
-        await callback.answer("Некорректный запрос", show_alert=True)
-        return
-
-    result = database.review_referral(friend_id, action == "approve")
-    if not result:
-        await callback.answer("Заявка уже обработана или не найдена", show_alert=True)
-        return
-    if result["approved"]:
-        note = f"\n\n✅ <b>Реферал подтверждён.</b> Пригласившему начислен билет (+{database.REF_TICKETS} 🎟)."
-        if bot:
-            try:
-                await bot.send_message(result["referrer_id"], f"🎉 Ваш реферал <code>{friend_id}</code> прошёл проверку! Начислено +{database.REF_TICKETS} 🎟.", parse_mode="HTML")
-            except Exception:
-                pass
-        await callback.answer("Реферал подтверждён")
-    else:
-        note = "\n\n❌ <b>Реферал отклонён.</b> Награда не начислена."
-        await callback.answer("Реферал отклонён")
-    try:
-        await callback.message.edit_text((callback.message.html_text or callback.message.text or "Проверка реферала") + note, parse_mode="HTML", reply_markup=None)
-    except Exception:
-        pass
 
 
 # ----------------- ОБРАБОТКА ПОКУПОК ИЗ МАГАЗИНА (ПОДАРКИ) -----------------
@@ -913,13 +880,15 @@ async def start_handler(message: types.Message, command: CommandObject = None):
 
     user = database.get_or_create_user(user_id, uname, referrer_id)
 
-    # Регистрация фиксируется в статистике; билет начисляется автоматически после активности и проверки подарка.
+    # Билет пригласившему уже начислен внутри get_or_create_user (раньше тут начислялся второй раз).
+    # Уведомляем, только если реферал реально засчитан (пригласивший есть в базе).
     if is_new and user.get("referrer_id") and bot:
         try:
             await bot.send_message(
                 user["referrer_id"],
-                f"👥 По вашей ссылке зарегистрировался новый игрок: <b>{h(uname)}</b>.\n"
-                "Билет будет начислен автоматически, когда друг проявит активность и проверка профиля пройдёт успешно.",
+                f"🎉 <b>У вас новый реферал!</b>\n"
+                f"👤 Игрок: {h(uname if not message.from_user.username else '@' + uname)}\n"
+                f"🎟 Вам начислено <b>+{database.REF_TICKETS} 🎟</b>!",
                 parse_mode="HTML"
             )
         except Exception:
@@ -931,8 +900,8 @@ async def start_handler(message: types.Message, command: CommandObject = None):
         f"💰 Твой баланс: <b>{user['balance']:.2f} ₽</b>\n"
         f"🎟 Билеты: <b>{user['tickets']} шт.</b>\n\n"
         f"👥 <b>Приглашай друзей:</b>\n"
-        f"Получай <b>{database.REF_TICKETS} 🎟</b> за каждого активного друга.\n"
-        + (f"🎁 <b>Приветственный бонус: {database.WELCOME_TICKETS} 🎟</b> уже на твоём счету!\n\n" if is_new else "")
+        f"Получай <b>{REF_PERCENT * 100:g}% от каждой их ставки</b> + <b>{database.REF_TICKETS} 🎟 за друга (сразу)!</b>\n\n"
+        + (f"🎁 <b>Приветственный бонус: {database.WELCOME_TICKETS + (database.REF_INVITEE_TICKETS if user.get('referrer_id') else 0)} 🎟</b> уже на твоём счету!\n\n" if is_new else "")
         + f"💳 Бонус к пополнению: <b>+{database.FIRST_DEPOSIT_BONUS_PCT * 100:g}%</b> на первое, затем <b>+{database.DEPOSIT_BONUS_PCT * 100:g}%</b> на каждое\n\n"
         f"👇 Нажми на кнопку ниже, чтобы открыть приложение:"
     )
@@ -1002,164 +971,28 @@ async def setup_bot_profile():
 
 # ----------------- АДМИН-ПАНЕЛЬ И КОМАНДЫ -----------------
 
-ADMIN_PENDING_ACTION = {}
-
-
-def admin_panel_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"), InlineKeyboardButton(text="🔍 Пользователь", callback_data="adm:user")],
-        [InlineKeyboardButton(text="➕ Начислить ₽", callback_data="adm:give"), InlineKeyboardButton(text="➖ Списать ₽", callback_data="adm:take")],
-        [InlineKeyboardButton(text="✏️ Установить баланс", callback_data="adm:setbalance"), InlineKeyboardButton(text="🎟 Выдать билеты", callback_data="adm:tickets")],
-        [InlineKeyboardButton(text="🎁 Создать промокод", callback_data="adm:promo_add"), InlineKeyboardButton(text="📋 Список промокодов", callback_data="adm:promo_list")],
-        [InlineKeyboardButton(text="🚫 Отключить промокод", callback_data="adm:promo_off")],
-        [InlineKeyboardButton(text="🧪 Тест StarsFlow", callback_data="adm:testwin"), InlineKeyboardButton(text="↩️ Вернуть заявку", callback_data="adm:unstuck")],
-        [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"), InlineKeyboardButton(text="⏰ Тест напоминания", callback_data="adm:remindtest")],
-        [InlineKeyboardButton(text="🎁 Проверка подарков", callback_data="adm:gifts")],
-        [InlineKeyboardButton(text="🛠 Включить / выключить техперерыв", callback_data="adm:maintenance")],
-        [InlineKeyboardButton(text="🔄 Обновить панель", callback_data="adm:home")],
-    ])
-
-
 @dp.message(Command("admin"))
 async def admin_panel(message: types.Message):
     if not is_admin(message.from_user.id):
         return
-    state = await asyncio.to_thread(database.get_maintenance_state)
-    status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
-    await message.answer(
-        "👑 <b>Панель администратора Lucky Stars</b>\n"
-        f"Технический перерыв: <b>{status}</b>\n\n"
-        "Выбери действие. Для операций с пользователем или промокодом бот попросит параметры отдельным сообщением.",
-        parse_mode="HTML", reply_markup=admin_panel_keyboard()
+
+    text = (
+        "👑 <b>Панель администратора Lucky Stars</b>\n\n"
+        "Доступные команды:\n"
+        "📊 <code>/stats</code> — статистика проекта\n"
+        "🔍 <code>/user @username</code> или <code>/user id</code> — инфо о пользователе\n"
+        "➕ <code>/give @username сумма</code> — начислить баланс\n"
+        "➖ <code>/take @username сумма</code> — списать баланс\n"
+        "✏️ <code>/setbalance @username сумма</code> — установить точный баланс\n"
+        "🎟 <code>/tickets @username количество</code> — выдать билеты\n"
+        "🎁 <code>/promo_add КОД билеты рубли [лимит] [дней]</code> — создать промокод\n"
+        "📋 <code>/promo_list</code> — список промокодов, <code>/promo_off КОД</code> — отключить\n"
+        "🧪 <code>/testwin количество</code> — прямой тест StarsFlow\n"
+        "↩️ <code>/unstuck номер</code> — вернуть зависшую заявку в очередь\n\n"
+        "📢 <code>/broadcast</code> — рассылка всем игрокам (текст или фото)\n"
+        "⏰ <code>/remindtest</code> — посмотреть ежедневное напоминание"
     )
-
-
-@dp.callback_query(F.data.startswith("adm:"))
-async def admin_panel_callback(callback: CallbackQuery):
-    admin_id = callback.from_user.id
-    if not is_admin(admin_id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    action = callback.data.split(":", 1)[1]
-    await callback.answer()
-    if action in {"home"}:
-        state = await asyncio.to_thread(database.get_maintenance_state)
-        status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
-        await callback.message.edit_text(f"👑 <b>Панель администратора Lucky Stars</b>\nТехнический перерыв: <b>{status}</b>\n\nВыбери действие.", parse_mode="HTML", reply_markup=admin_panel_keyboard())
-        return
-    if action == "stats":
-        stats = await asyncio.to_thread(database.get_stats)
-        text = ("📊 <b>Статистика Lucky Stars</b>\n\n"
-                f"👥 Пользователей: <b>{stats['total_users']}</b>\n"
-                f"🎲 Игр: <b>{stats['total_games']}</b>\n"
-                f"💸 Оборот: <b>{stats['total_turnover']} ₽</b>\n"
-                f"🏆 Побед: <b>{stats['total_wins']}</b>\n"
-                f"🎟 Билетов выдано: <b>{stats.get('total_tickets', 0)}</b>")
-        await callback.message.answer(text, parse_mode="HTML", reply_markup=admin_panel_keyboard())
-        return
-    if action == "promo_list":
-        rows = await asyncio.to_thread(database.list_promos)
-        lines = [f"{'🟢' if r['active'] else '⚪'} <code>{h(r['code'])}</code> — {r['tickets']} 🎟 + {r['rub']:g} ₽; {r['used']}/{r['max_uses'] or '∞'}" for r in rows]
-        await callback.message.answer("🎁 <b>Промокоды</b>\n\n" + ("\n".join(lines) if lines else "Промокодов пока нет."), parse_mode="HTML")
-        return
-    if action == "maintenance":
-        current = await asyncio.to_thread(database.get_maintenance_state)
-        new_state = await asyncio.to_thread(database.set_maintenance_state, not current.get("enabled"), current.get("message"))
-        await callback.message.answer("🛠 Технический перерыв включён." if new_state['enabled'] else "✅ Технический перерыв выключен.", reply_markup=admin_panel_keyboard())
-        return
-    if action == "broadcast":
-        BROADCAST_PENDING.pop(admin_id, None)
-        BROADCAST_WAIT.add(admin_id)
-        await callback.message.answer("📢 Отправь следующим сообщением текст или фото для рассылки. Для отмены — /cancel.")
-        return
-    if action == "remindtest":
-        kb = open_app_keyboard("🎁 Забрать бонус")
-        await callback.message.answer(reminder_text(5, True), parse_mode="HTML", reply_markup=kb)
-        await callback.message.answer(reminder_text(0, False), parse_mode="HTML", reply_markup=kb)
-        return
-    if action == "gifts":
-        try:
-            mapping = await resolve_tg_gift_ids(force=True)
-            lines = [f"{'✅' if key in mapping else '❌'} {h(name)} — {h(mapping.get(key, 'не найден'))}" for key, (name, icon, stars) in GIFT_CATALOG.items()]
-            await callback.message.answer("🎁 <b>Проверка Telegram-подарков</b>\n" + "\n".join(lines), parse_mode="HTML")
-        except Exception as e:
-            await callback.message.answer(f"Не удалось проверить подарки: {h(str(e))}")
-        return
-    prompts = {
-        "user": "Отправь Telegram @username или числовой ID пользователя.",
-        "give": "Отправь: @username сумма (например: @ivan 50).",
-        "take": "Отправь: @username сумма (например: @ivan 10).",
-        "setbalance": "Отправь: @username новый_баланс.",
-        "tickets": "Отправь: @username количество_билетов.",
-        "promo_add": "Отправь: КОД билеты рубли [лимит] [дней].",
-        "promo_off": "Отправь код промокода, который нужно отключить.",
-        "testwin": "Отправь количество Stars для теста (например 50).",
-        "unstuck": "Отправь номер зависшей заявки.",
-    }
-    if action in prompts:
-        ADMIN_PENDING_ACTION[admin_id] = action
-        await callback.message.answer("✏️ " + prompts[action] + "\n\nДля отмены отправь /cancel.")
-
-
-@dp.message(lambda message: message.from_user is not None and message.from_user.id in ADMIN_PENDING_ACTION)
-async def admin_pending_input(message: types.Message):
-    admin_id = message.from_user.id
-    if not is_admin(admin_id):
-        ADMIN_PENDING_ACTION.pop(admin_id, None)
-        return
-    if (message.text or "").strip() == "/cancel":
-        ADMIN_PENDING_ACTION.pop(admin_id, None)
-        await message.answer("Действие отменено.", reply_markup=admin_panel_keyboard())
-        return
-    action = ADMIN_PENDING_ACTION.pop(admin_id)
-    parts = (message.text or "").split()
-    try:
-        if action in {"user", "give", "take", "setbalance", "tickets"}:
-            if not parts:
-                raise ValueError("Не указан пользователь")
-            target = resolve_target_user(admin_id, message.from_user.username, parts[0])
-            if not target:
-                raise ValueError("Пользователь не найден")
-            if action == "user":
-                await message.answer(f"👤 <b>Пользователь</b>\nID: <code>{target['user_id']}</code>\nИмя: <b>{h(target['username'])}</b>\nБаланс: <b>{target['balance']:.2f} ₽</b>\nБилеты: <b>{target['tickets']}</b>\nРефералов: <b>{target.get('ref_count', 0)}</b>", parse_mode="HTML")
-            elif len(parts) < 2:
-                raise ValueError("Укажи ещё сумму или количество")
-            elif action == "tickets":
-                count = int(parts[1]); database.add_user_tickets(target['user_id'], count)
-                await message.answer(f"🎟 Выдано {count} билетов пользователю {h(target['username'])}.", parse_mode="HTML")
-            else:
-                amount = float(parts[1].replace(',', '.'))
-                if amount < 0: raise ValueError("Сумма не может быть отрицательной")
-                if action == "give": database.update_user_balance(target['user_id'], amount)
-                elif action == "take": database.update_user_balance(target['user_id'], -amount)
-                else: database.set_user_balance(target['user_id'], amount)
-                updated = resolve_target_user(admin_id, message.from_user.username, str(target['user_id']))
-                await message.answer(f"✅ Баланс {h(target['username'])}: <b>{updated['balance']:.2f} ₽</b>.", parse_mode="HTML")
-        elif action == "promo_add":
-            if len(parts) < 3: raise ValueError("Формат: КОД билеты рубли [лимит] [дней]")
-            code=parts[0].upper(); tickets=int(parts[1]); rub=float(parts[2].replace(',', '.'))
-            max_uses=int(parts[3]) if len(parts)>3 else 0; days=int(parts[4]) if len(parts)>4 else None
-            if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code) or min(tickets, rub, max_uses) < 0: raise ValueError("Некорректные параметры промокода")
-            database.create_promo(code, tickets, rub, max_uses, days)
-            await message.answer(f"✅ Промокод <code>{h(code)}</code> создан.", parse_mode="HTML")
-        elif action == "promo_off":
-            if not parts: raise ValueError("Укажи код")
-            ok=database.set_promo_active(parts[0], False)
-            await message.answer("✅ Промокод отключён." if ok else "Промокод не найден.")
-        elif action == "testwin":
-            amount=int(parts[0]) if parts else 50
-            if amount <= 0 or amount > 10000: raise ValueError("Количество должно быть от 1 до 10000")
-            username=message.from_user.username or message.from_user.first_name
-            await message.answer(f"⏳ Тест StarsFlow: {amount} ⭐ для @{username}...")
-            success, details, uncertain = await send_stars_via_starsflow(username, amount)
-            await message.answer(("✅ Успех\n" if success else "❌ Не удалось\n") + h(str(details)), parse_mode="HTML")
-        elif action == "unstuck":
-            if not parts or not parts[0].isdigit(): raise ValueError("Нужен числовой номер заявки")
-            database.release_request("payout_requests", int(parts[0]))
-            await message.answer(f"↩️ Заявка #{parts[0]} возвращена в очередь.")
-    except Exception as e:
-        await message.answer(f"❌ {h(str(e))}", parse_mode="HTML")
-    await message.answer("👑 Панель администратора", reply_markup=admin_panel_keyboard())
+    await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("testwin"))
 async def test_win_handler(message: types.Message):
@@ -1418,24 +1251,35 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
 async def successful_payment(message: types.Message):
     payment = message.successful_payment
     user_id = message.from_user.id
-    stars_amount = payment.total_amount
-    rub_added = stars_amount * STARS_DEPOSIT_RATE
 
-    # Зачисление, депозитный бонус, журнал и ключ идемпотентности фиксируются одной транзакцией.
-    database.get_or_create_user(user_id, message.from_user.username or message.from_user.first_name or "")
-    is_new_payment, bonus, was_first = database.apply_stars_payment(
-        payment.telegram_payment_charge_id, user_id, stars_amount, rub_added
-    )
+    stars_amount = payment.total_amount  # фактически оплаченная сумма из Telegram
+
+    # Идемпотентность: один и тот же платёж не зачисляем дважды
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING RETURNING charge_id",
+                (payment.telegram_payment_charge_id, user_id, stars_amount)
+            )
+            is_new_payment = cur.fetchone() is not None
+            conn.commit()
     if not is_new_payment:
         logger.warning(f"Повторный апдейт оплаты {payment.telegram_payment_charge_id} — пропущен")
         return
 
+    rub_added = stars_amount * STARS_DEPOSIT_RATE
+    database.update_user_balance(user_id, rub_added)
+    
+    bonus, was_first = database.process_deposit_bonus(user_id, rub_added)
     bonus_msg = f"\n🎁 <b>+{bonus:.2f} ₽</b> бонуса за {'первое пополнение' if was_first else 'пополнение'}!" if bonus > 0 else ""
+
     await message.answer(
         f"🎉 <b>Оплата прошла успешно!</b>\n\n"
         f"Зачислено за {stars_amount} ⭐: <b>+{rub_added:.2f} ₽</b>{bonus_msg}",
         parse_mode="HTML"
     )
+
 
 
 # ----------------- РАССЫЛКИ И НАПОМИНАНИЯ -----------------
@@ -1687,40 +1531,6 @@ async def unmute_handler(message: types.Message):
     await asyncio.to_thread(database.set_notify_daily, message.from_user.id, True)
     await message.answer("🔔 Напоминания о ежедневном бонусе включены.")
 
-@dp.message(Command("maintenance"))
-@dp.message(Command("tech_on"))
-@dp.message(Command("tech_off"))
-async def maintenance_handler(message: types.Message, command: CommandObject):
-    """Включает/выключает техперерыв во всём Mini App и блокирует изменяющие API-запросы."""
-    if not is_admin(message.from_user.id):
-        return
-    args = (command.args or "").strip()
-    invoked = (message.text or "").split()[0].split("@", 1)[0].lower()
-    parts = args.split(maxsplit=1)
-    mode = ("on" if invoked == "/tech_on" else "off" if invoked == "/tech_off" else (parts[0].lower() if parts else "toggle"))
-    current = await asyncio.to_thread(database.get_maintenance_state)
-    if mode in ("off", "выкл", "выключить", "0"):
-        state = await asyncio.to_thread(database.set_maintenance_state, False, current.get("message"))
-        await message.answer("✅ Технический перерыв выключен. Lucky Stars снова доступен игрокам.")
-        return
-    if mode not in ("on", "вкл", "включить", "1", "toggle"):
-        await message.answer("Использование: /maintenance on [сообщение] или /maintenance off")
-        return
-    enabled = True if mode != "toggle" else not current["enabled"]
-    custom_message = parts[1] if len(parts) > 1 else current.get("message")
-    state = await asyncio.to_thread(database.set_maintenance_state, enabled, custom_message)
-    if enabled:
-        await message.answer(
-            "🛠️ <b>Технический перерыв включён.</b>\n"
-            "Игроки увидят заставку, а игровые и финансовые операции будут временно заблокированы.\n\n"
-            f"Сообщение: {h(state['message'])}\n\n"
-            "Выключить: /tech_off или /maintenance off",
-            parse_mode="HTML"
-        )
-    else:
-        await message.answer("✅ Технический перерыв выключен. Lucky Stars снова доступен игрокам.")
-
-
 @dp.my_chat_member()
 async def on_my_chat_member(event: ChatMemberUpdated):
     """Запоминаем, кто заблокировал бота или вернулся, чтобы рассылки не шли в пустоту."""
@@ -1780,30 +1590,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-@app.middleware("http")
-async def maintenance_guard(request: Request, call_next):
-    """При техперерыве блокируем все изменяющие API-запросы, кроме heartbeat и служебных методов."""
-    path = request.url.path
-    if request.method == "POST" and path.startswith("/api/") and path not in (
-        "/api/ping", "/api/fair/client-seed", "/api/fair/rotate", "/api/cron/daily"
-    ):
-        # Администраторы могут проверять приложение во время техперерыва.
-        tg_user = verify_init_data(request.headers.get("X-Telegram-Init-Data", ""))
-        if tg_user and is_admin(int(tg_user.get("id", 0))):
-            return await call_next(request)
-        try:
-            state = await asyncio.to_thread(database.get_maintenance_state)
-        except Exception as e:
-            logger.error(f"Не удалось прочитать состояние техперерыва: {e}")
-            state = {"enabled": False}
-        if state.get("enabled"):
-            return JSONResponse(
-                status_code=503,
-                content={"maintenance": True, "detail": state.get("message") or "Технический перерыв"}
-            )
-    return await call_next(request)
-
 @app.get("/", response_class=HTMLResponse)
 def home():
     if os.path.exists("index.html"):
@@ -1854,7 +1640,7 @@ def remember_profile(user_id: int, tg_user):
         logger.warning(f"Профиль {user_id}: {e}")
 
 @app.get("/api/user/{user_id}")
-async def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
+def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
     username = require_auth(user_id, x_telegram_init_data, username)
     try:
         user_data = database.get_or_create_user(user_id, username)
@@ -1868,37 +1654,6 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
         try:
             database.mark_app_opened(user_id)
             user_data["daily"] = database.get_daily_status(user_id, DAILY_REWARDS)
-            review = database.record_referral_activity(user_id)
-            if review and bot:
-                # Bot API getUserGifts позволяет автоматически проверить, есть ли у пользователя подарок.
-                # Дату создания Telegram-аккаунта API не раскрывает, поэтому используем историю активности.
-                try:
-                    gifts_data = await tg_api("getUserGifts", {"user_id": user_id, "limit": 1})
-                    if gifts_data.get("ok"):
-                        gift_count = int((gifts_data.get("result") or {}).get("total_count") or 0)
-                        await asyncio.to_thread(database.save_referral_gift_check, user_id, gift_count)
-                        if gift_count > 0:
-                            approved = await asyncio.to_thread(database.review_referral, user_id, True)
-                            if approved and approved.get("approved"):
-                                try:
-                                    await bot.send_message(
-                                        approved["referrer_id"],
-                                        f"🎉 Ваш приглашённый друг прошёл проверку активности и Telegram-профиля! Начислено +{database.REF_TICKETS} 🎟.",
-                                        parse_mode="HTML"
-                                    )
-                                except Exception:
-                                    pass
-                                logger.info(f"Реферал {user_id} подтверждён автоматически: gifts={gift_count}")
-                    else:
-                        logger.warning(f"getUserGifts для {user_id}: {gifts_data.get('description', 'неизвестная ошибка')}")
-                        # Если метод Telegram временно недоступен, оставляем ручной резервный вариант.
-                        await notify_admins(
-                            "⚠️ <b>Не удалось автоматически проверить подарок реферала</b>\n"
-                            f"ID: <code>{user_id}</code> · пригласивший: <code>{review['referrer_id']}</code>\n"
-                            "Проверьте профиль вручную и используйте /refapprove или /refreject (если команды доступны)."
-                        )
-                except Exception as gift_error:
-                    logger.warning(f"Проверка подарков реферала {user_id}: {gift_error}")
         except Exception as de:
             logger.error(f"Ошибка daily/funnel: {de}")
         
@@ -1914,34 +1669,10 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
                 completed = [row["task_id"] for row in cur.fetchall()]
                 user_data["completed_tasks"] = completed
 
-        user_data["ref_approved_count"] = await asyncio.to_thread(database.count_approved_referrals, user_id)
-        maintenance_state = await asyncio.to_thread(database.get_maintenance_state)
-        tg_user_for_admin = verify_init_data(x_telegram_init_data)
-        maintenance_state["is_admin"] = bool(tg_user_for_admin and is_admin(int(tg_user_for_admin.get("id", 0))))
-        user_data["maintenance"] = maintenance_state
         return user_data
     except Exception as e:
         logger.error(f"Ошибка /api/user: {e}")
         raise HTTPException(status_code=500, detail="Ошибка сервера, попробуйте позже")
-
-
-@app.get("/api/maintenance")
-async def maintenance_status_api(x_telegram_init_data: str = Header(default="")):
-    state = await asyncio.to_thread(database.get_maintenance_state)
-    tg_user = verify_init_data(x_telegram_init_data)
-    admin = bool(tg_user and is_admin(int(tg_user.get("id", 0))))
-    return {**state, "is_admin": admin}
-
-
-@app.get("/api/referrals/{user_id}")
-async def get_referrals_api(user_id: int, x_telegram_init_data: str = Header(default="")):
-    require_auth(user_id, x_telegram_init_data)
-    try:
-        rows = await asyncio.to_thread(database.get_referral_details, user_id)
-        return {"referrals": rows, "total": len(rows)}
-    except Exception as e:
-        logger.error(f"Ошибка списка рефералов {user_id}: {e}")
-        raise HTTPException(status_code=500, detail="Не удалось загрузить список рефералов")
 
 
 # ----------------- API: ПРОВЕРКА ЗАДАНИЯ ПОДПИСКИ -----------------
@@ -2928,11 +2659,21 @@ async def buy_shop_gift(req: ShopBuyRequest, x_telegram_init_data: str = Header(
         raise HTTPException(status_code=400, detail="Такого товара нет в магазине")
 
     database.get_or_create_user(req.user_id, req.username)
-    order_id, remaining_tickets = database.create_shop_order(req.user_id, req.username, req.gift_name, price)
-    if order_id is None:
+    if database.try_spend_tickets(req.user_id, price) is None:
         raise HTTPException(status_code=400, detail=f"Не хватает билетов! Нужно {price} 🎟")
     updated_user = database.get_or_create_user(req.user_id)
-    updated_user["tickets"] = remaining_tickets
+
+    # Записываем заказ в таблицу shop_orders
+    order_id = None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status)
+                VALUES (%s, %s, %s, %s, 'pending') RETURNING id;
+            """, (req.user_id, req.username, req.gift_name, price))
+            row = cur.fetchone()
+            order_id = row["id"] if isinstance(row, dict) else row[0]
+            conn.commit()
 
     gift_icon = "🎁"
     if "Сердечко" in req.gift_name: gift_icon = "💖"
@@ -3005,6 +2746,19 @@ async def make_spin(req: SpinRequest, x_telegram_init_data: str = Header(default
     # Атомарное списание: два одновременных запроса не уведут баланс в минус
     if database.try_spend_balance(req.user_id, cost) is None:
         raise HTTPException(status_code=400, detail="Недостаточно средств на балансе")
+    
+    ref_id, ref_bonus = database.reward_referrer_on_bet(req.user_id, cost, REF_PERCENT)
+    if ref_id and ref_bonus > 0 and bot:
+        try:
+            await bot.send_message(
+                ref_id,
+                f"💰 <b>Партнерский бонус!</b>\n"
+                f"Ваш реферал сделал ставку в рулетке на сумму <b>{cost:.2f} ₽</b>.\n"
+                f"Вам начислено {REF_PERCENT * 100:g}%: <b>+{ref_bonus:.2f} ₽</b>!",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
     
     stream, fmeta = fair_begin(req.user_id, "lucky")
     roll = int(next(stream) * 10000) / 100
@@ -3166,6 +2920,19 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
         database.log_case_open(req.user_id, req.username, case["id"], price, prize["type"], prize["title"], prize["value"])
     except Exception as e:
         logger.error(f"Ошибка лога кейса: {e}")
+
+    try:
+        ref_id, ref_bonus = database.reward_referrer_on_bet(req.user_id, price, REF_PERCENT)
+        if ref_id and ref_bonus > 0 and bot:
+            await bot.send_message(
+                ref_id,
+                f"💰 <b>Партнерский бонус!</b>\n"
+                f"Ваш реферал открыл кейс на <b>{price:.2f} ₽</b>.\n"
+                f"Вам начислено {REF_PERCENT * 100:g}%: <b>+{ref_bonus:.2f} ₽</b>!",
+                parse_mode="HTML"
+            )
+    except Exception:
+        pass
 
     if prize["type"] in ("stars", "gift"):
         try:
