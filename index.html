@@ -2251,34 +2251,15 @@ button{transition:transform .16s ease,filter .16s ease}button:active{filter:brig
     let currentCase = null;
     let caseBusy = false;
 
-    async function loadCases(attempt = 0) {
+    async function loadCases() {
       const box = document.getElementById('cases-list');
-      if (!box) return;
-      if (attempt === 0) {
-        box.innerHTML = '<div style="color:var(--text-muted);font-size:12px;padding:12px 4px;">Загрузка кейсов...</div>';
-      }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
       try {
-        const res = await fetch(`${API_URL}/api/cases`, {
-          signal: controller.signal,
-          cache: 'no-store'
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (!Array.isArray(data)) throw new Error('invalid cases response');
-        casesData = data;
+        const res = await fetch(`${API_URL}/api/cases`);
+        if (!res.ok) throw new Error('bad status');
+        casesData = await res.json();
         renderCases();
       } catch (e) {
-        console.warn('Не удалось загрузить кейсы:', e);
-        if (attempt < 2) {
-          box.innerHTML = '<div style="color:var(--text-muted);font-size:12px;padding:12px 4px;">Сервер отвечает медленно. Повторяем загрузку...</div>';
-          setTimeout(() => loadCases(attempt + 1), 1500 * (attempt + 1));
-        } else {
-          box.innerHTML = `<div style="color:var(--text-muted);font-size:12px;padding:12px 4px;">Не удалось загрузить кейсы. <a href="#" onclick="loadCases(0);return false;" style="color:var(--accent-yellow);">Попробовать снова</a></div>`;
-        }
-      } finally {
-        clearTimeout(timer);
+        box.innerHTML = `<div style="color:var(--text-muted);font-size:12px;padding:12px 4px;">Не удалось загрузить кейсы. <a href="#" onclick="loadCases();return false;" style="color:var(--accent-yellow);">Повторить</a></div>`;
       }
     }
 
