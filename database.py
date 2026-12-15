@@ -299,7 +299,7 @@ def mask_username(username: str) -> str:
 def get_or_create_user(user_id: int, username: str = "", referrer_id: int = None):
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT user_id, username, balance, tickets, referrer_id, ref_count, ref_earned, has_deposited FROM users WHERE user_id = %s", (user_id,))
+            cursor.execute("SELECT user_id, username, balance, tickets, referrer_id, ref_count, ref_earned, has_deposited, is_premium FROM users WHERE user_id = %s", (user_id,))
             row = cursor.fetchone()
             
             clean_user = username.strip().lstrip("@") if username else f"id{user_id}"
@@ -344,7 +344,8 @@ def get_or_create_user(user_id: int, username: str = "", referrer_id: int = None
                 "referrer_id": row.get("referrer_id"),
                 "ref_count": row.get("ref_count") or 0,
                 "ref_earned": float(row.get("ref_earned") or 0.0),
-                "has_deposited": row.get("has_deposited") or False
+                "has_deposited": row.get("has_deposited") or False,
+                "is_premium": row.get("is_premium") or False
             }
 
 def deposit_bonus_amount(deposit_rub: float, first: bool) -> float:
