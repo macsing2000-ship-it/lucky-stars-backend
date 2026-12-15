@@ -1640,7 +1640,7 @@ def remember_profile(user_id: int, tg_user):
         logger.warning(f"Профиль {user_id}: {e}")
 
 @app.get("/api/user/{user_id}")
-def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
+async def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
     username = require_auth(user_id, x_telegram_init_data, username)
     try:
         user_data = database.get_or_create_user(user_id, username)
@@ -1654,8 +1654,41 @@ def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Heade
         try:
             database.mark_app_opened(user_id)
             user_data["daily"] = database.get_daily_status(user_id, DAILY_REWARDS)
+            candidate = await asyncio.to_thread(database.record_referral_activity, user_id)
+            if candidate and bot:
+                has_photo = False
+                gift_count = 0
+                profile_check_ok = False
+                try:
+                    photos_data = await tg_api("getUserProfilePhotos", {"user_id": user_id, "limit": 1})
+                    if photos_data.get("ok"):
+                        has_photo = int((photos_data.get("result") or {}).get("total_count") or 0) > 0
+                        profile_check_ok = True
+                except Exception as photo_error:
+                    logger.warning(f"Проверка аватарки реферала {user_id}: {photo_error}")
+                try:
+                    gifts_data = await tg_api("getUserGifts", {"user_id": user_id, "limit": 1})
+                    if gifts_data.get("ok"):
+                        gift_count = int((gifts_data.get("result") or {}).get("total_count") or 0)
+                        profile_check_ok = True
+                except Exception as gift_error:
+                    logger.warning(f"Проверка подарков реферала {user_id}: {gift_error}")
+                is_premium = bool(tg_u and tg_u.get("is_premium"))
+                if profile_check_ok or is_premium:
+                    await asyncio.to_thread(database.save_referral_profile_check, user_id, has_photo, gift_count, is_premium)
+                    if has_photo or gift_count > 0 or is_premium:
+                        approved = await asyncio.to_thread(database.review_referral, user_id, True)
+                        if approved and approved.get("approved"):
+                            try:
+                                await bot.send_message(
+                                    approved["referrer_id"],
+                                    f"🎉 Ваш приглашённый друг прошёл проверку! Начислен +{database.REF_TICKETS} 🎟."
+                                )
+                            except Exception as notify_error:
+                                logger.warning(f"Не удалось уведомить пригласившего {approved['referrer_id']}: {notify_error}")
+                            logger.info(f"Реферал {user_id} подтверждён: avatar={has_photo}, gifts={gift_count}, premium={is_premium}")
         except Exception as de:
-            logger.error(f"Ошибка daily/funnel: {de}")
+            logger.error(f"Ошибка daily/referral: {de}")
         
         _first = not user_data.get("has_deposited")
         user_data["stars_rate"] = STARS_DEPOSIT_RATE
@@ -1669,10 +1702,22 @@ def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Heade
                 completed = [row["task_id"] for row in cur.fetchall()]
                 user_data["completed_tasks"] = completed
 
+        user_data["ref_approved_count"] = await asyncio.to_thread(database.count_approved_referrals, user_id)
         return user_data
     except Exception as e:
         logger.error(f"Ошибка /api/user: {e}")
         raise HTTPException(status_code=500, detail="Ошибка сервера, попробуйте позже")
+
+
+@app.get("/api/referrals/{user_id}")
+async def get_referrals_api(user_id: int, x_telegram_init_data: str = Header(default="")):
+    require_auth(user_id, x_telegram_init_data)
+    try:
+        rows = await asyncio.to_thread(database.get_referral_details, user_id)
+        return {"referrals": rows, "total": len(rows)}
+    except Exception as e:
+        logger.error(f"Ошибка списка рефералов {user_id}: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось загрузить список рефералов")
 
 
 # ----------------- API: ПРОВЕРКА ЗАДАНИЯ ПОДПИСКИ -----------------
