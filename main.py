@@ -1644,6 +1644,7 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
     username = require_auth(user_id, x_telegram_init_data, username)
     try:
         user_data = database.get_or_create_user(user_id, username)
+        tg_u = None
         try:
             tg_u = verify_init_data(x_telegram_init_data)
             if tg_u is not None:
