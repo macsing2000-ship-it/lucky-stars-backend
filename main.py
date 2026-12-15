@@ -1857,18 +1857,19 @@ def remember_profile(user_id: int, tg_user):
 async def get_user(user_id: int, username: str = "", x_telegram_init_data: str = Header(default="")):
     username = require_auth(user_id, x_telegram_init_data, username)
     try:
-        user_data = database.get_or_create_user(user_id, username)
+        # psycopg2 is synchronous: do not run database I/O on the async event loop.
+        user_data = await asyncio.to_thread(database.get_or_create_user, user_id, username)
         try:
             tg_u = verify_init_data(x_telegram_init_data)
             if tg_u is not None:
-                database.set_premium_flag(user_id, bool(tg_u.get("is_premium")))
-                remember_profile(user_id, tg_u)
+                await asyncio.to_thread(database.set_premium_flag, user_id, bool(tg_u.get("is_premium")))
+                await asyncio.to_thread(remember_profile, user_id, tg_u)
         except Exception as pe:
             logger.error(f"Ошибка записи Premium: {pe}")
         try:
-            database.mark_app_opened(user_id)
-            user_data["daily"] = database.get_daily_status(user_id, DAILY_REWARDS)
-            review = database.record_referral_activity(user_id)
+            await asyncio.to_thread(database.mark_app_opened, user_id)
+            user_data["daily"] = await asyncio.to_thread(database.get_daily_status, user_id, DAILY_REWARDS)
+            review = await asyncio.to_thread(database.record_referral_activity, user_id)
             if review and bot:
                 # Bot API getUserGifts позволяет автоматически проверить, есть ли у пользователя подарок.
                 # Дату создания Telegram-аккаунта API не раскрывает, поэтому используем историю активности.
@@ -1908,11 +1909,13 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
             "first": _first, "next": database.DEPOSIT_BONUS_PCT,
             "pct": database.FIRST_DEPOSIT_BONUS_PCT if _first else database.DEPOSIT_BONUS_PCT,
         }
-        with database.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT task_id FROM completed_tasks WHERE user_id = %s", (user_id,))
-                completed = [row["task_id"] for row in cur.fetchall()]
-                user_data["completed_tasks"] = completed
+        def _load_completed_tasks():
+            with database.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT task_id FROM completed_tasks WHERE user_id = %s", (user_id,))
+                    return [row["task_id"] for row in cur.fetchall()]
+
+        user_data["completed_tasks"] = await asyncio.to_thread(_load_completed_tasks)
 
         user_data["ref_approved_count"] = await asyncio.to_thread(database.count_approved_referrals, user_id)
         maintenance_state = await asyncio.to_thread(database.get_maintenance_state)
