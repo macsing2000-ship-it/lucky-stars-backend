@@ -1219,8 +1219,9 @@
 
     /* Магазин подарков — отдельная витрина, не смешиваем с кейсами */
     #page-shop { padding-top:10px; }
-    #page-shop::before { content:"Магазин"; display:block; font-size:22px; font-weight:900; margin:2px 2px 4px; }
-    #page-shop::after { content:"Подарки и награды за билеты"; display:block; color:#9693b5; font-size:12px; margin:-1px 2px 14px; }
+    .shop-page-heading { margin:2px 2px 13px; }
+    .shop-page-heading h2 { font-size:22px; font-weight:900; letter-spacing:-.4px; }
+    .shop-page-heading p { color:#9693b5; font-size:12px; margin-top:4px; }
     .shop-tk { margin:0 0 12px; }
     .gifts-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
     .gift-card {
@@ -1390,6 +1391,7 @@
     </div>
 
     <div class="page" id="page-shop">
+      <div class="shop-page-heading"><h2>Магазин</h2><p>Подарки и награды за билеты</p></div>
       <div class="shop-tk"><div class="bal-pill tk"><span id="user-tickets"><span class="emo">🎟️</span><span>…</span></span></div></div>
       <div class="gifts-grid">
         <div class="gift-card">
