@@ -1263,6 +1263,30 @@
     .tab-btn.active { color:#ffd66e; }
     .tab-btn.active::before { background:linear-gradient(90deg,#f7d36e,#fff0a9,#e5a72e); }
 
+  
+    /* LUCKY STARS — PROFILE / FOUR TAB COSMIC LAYOUT */
+    .pages-slider { width:400%; } .page { width:25%; }
+    body { background:radial-gradient(ellipse at 8% 22%,rgba(71,25,142,.15),transparent 38%),radial-gradient(ellipse at 92% 68%,rgba(0,75,115,.10),transparent 38%),#02030a; }
+    body::before { background:radial-gradient(55% 28% at 82% 76%,rgba(25,63,111,.11),transparent 72%),radial-gradient(48% 25% at 8% 45%,rgba(75,31,137,.14),transparent 72%); }
+    .profile-shell { padding:7px 0 18px; }
+    .profile-hero { display:grid;grid-template-columns:104px minmax(0,1fr);gap:13px;align-items:center;padding:13px 3px 15px; }
+    .profile-avatar { width:104px;height:104px;border-radius:50%;flex:none;overflow:hidden;border:3px solid #a45cff;background:linear-gradient(145deg,#32145c,#080b20);box-shadow:0 0 0 4px rgba(156,91,255,.10),0 0 25px rgba(146,64,255,.32);display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:900;position:relative; }
+    .profile-avatar img { width:100%;height:100%;object-fit:cover;display:block; }
+    .profile-hero-main { min-width:0; } .profile-name { font-size:25px;font-weight:900;line-height:1.15;margin:0 0 12px; }
+    .profile-shortcuts { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px; }
+    .profile-shortcut { min-width:0;min-height:88px;padding:9px 4px 8px;border-radius:17px;border:1px solid rgba(151,105,238,.38);background:linear-gradient(150deg,rgba(20,17,48,.95),rgba(5,8,23,.96));color:#eeeaff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;box-shadow:0 7px 18px rgba(0,0,0,.22),inset 0 1px rgba(255,255,255,.05);font-size:10.5px;font-weight:700;line-height:1.15;text-align:center; }
+    .profile-shortcut .shortcut-icon { font-size:29px;line-height:1;filter:drop-shadow(0 0 9px rgba(133,91,255,.45)); }
+    .profile-shortcut:active { transform:scale(.97); }
+    .profile-subtabs { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:4px 0 13px;padding:4px;border-radius:17px;background:rgba(8,9,24,.86);border:1px solid rgba(134,99,211,.20); }
+    .profile-subtab { min-height:39px;border:0;border-radius:13px;background:transparent;color:#9994b5;font-weight:800;font-size:12px; }
+    .profile-subtab.active { color:#171020;background:linear-gradient(135deg,#fff,#e9e6f4);box-shadow:0 2px 12px rgba(255,255,255,.12); }
+    .profile-panel { display:none;animation:profilePanelIn .2s ease; } .profile-panel.active { display:block; }
+    @keyframes profilePanelIn { from {opacity:.5;transform:translateY(4px)} to {opacity:1;transform:translateY(0)} }
+    .profile-panel .card { margin-bottom:11px; } .profile-panel-title { font-size:16px;font-weight:900;margin:3px 2px 10px;color:#f4efff; }
+    .profile-panel .section-title { margin-top:0; } #profile-promo-card { scroll-margin-top:20px; }
+    .tabbar { grid-template-columns:repeat(4,minmax(0,1fr)); } .tab-btn { min-width:0; }
+    @media(max-width:370px) { .profile-hero { grid-template-columns:88px minmax(0,1fr);gap:9px; } .profile-avatar { width:88px;height:88px; } .profile-name { font-size:21px;margin-bottom:9px; } .profile-shortcut { min-height:78px;font-size:9.5px; } .profile-shortcut .shortcut-icon { font-size:25px; } .profile-subtab { font-size:11px; } }
+
   </style>
 </head>
 <body>
@@ -1460,62 +1484,34 @@
     </div>
 
     <!-- СТРАНИЦА 3: ПРОФИЛЬ -->
-    <div class="page" id="page-ref">
-      <div class="profile-card">
-        <div class="profile-top">
-          <div class="profile-avatar" id="profile-avatar"></div>
-          <div class="profile-name" id="profile-name"></div>
-        </div>
-        <div class="profile-bal" id="profile-balance">0.00 ₽</div>
-        <button class="play-btn" style="margin-top:0;" onclick="openDepositModal()">Пополнить</button>
+    <div class="page" id="page-ref"><div class="profile-shell">
+      <div class="profile-hero"><div class="profile-avatar" id="profile-avatar"></div><div class="profile-hero-main">
+        <div class="profile-name" id="profile-name"></div><div class="profile-shortcuts">
+          <button class="profile-shortcut" type="button" onclick="document.getElementById('profile-promo-card').scrollIntoView({behavior:'smooth',block:'center'})"><span class="shortcut-icon">🎟️</span><span>Промокод</span></button>
+          <button class="profile-shortcut" type="button" onclick="openFair()"><span class="shortcut-icon">🛡️</span><span>Честная игра</span></button>
+          <button class="profile-shortcut" type="button" onclick="setProfileTab('referrals')"><span class="shortcut-icon">📊</span><span>Статистика</span></button>
+        </div></div></div>
+      <div class="profile-subtabs">
+        <button class="profile-subtab active" id="profile-tab-inventory" onclick="setProfileTab('inventory')">Инвентарь</button>
+        <button class="profile-subtab" id="profile-tab-referrals" onclick="setProfileTab('referrals')">Реферал</button>
+        <button class="profile-subtab" id="profile-tab-tasks" onclick="setProfileTab('tasks')">Задания</button>
       </div>
-
-      <div class="card" onclick="openFair()" style="cursor:pointer; display:flex; align-items:center; gap:12px;">
-        <div style="font-size:30px;">🛡️</div><div style="flex:1; font-weight:800;">Честная игра<div style="font-size:12px; font-weight:600; color:var(--text-muted);">Сиды, хеши и проверка итогов</div></div><div style="font-size:22px; color:var(--text-muted);">›</div>
-      </div>
-
-      <div class="card">
-        <div class="section-title" style="margin-top:0;">🎒 Инвентарь</div>
-        <div id="my-gifts"><div class="inv-empty">Здесь появятся выпавшие подарки и NFT</div></div>
-      </div>
-
-      <div class="card">
-        <div class="section-title" style="margin-top:0;">🎁 Промокод</div>
-        <div style="display:flex; gap:8px;">
-          <input id="promo-input" type="text" maxlength="40" placeholder="Ваш код" autocomplete="off" autocapitalize="characters"
-                 style="flex:1; min-width:0; padding:11px 12px; border-radius:12px; border:1px solid rgba(255,255,255,0.12); background:rgba(255,255,255,0.05); color:#fff; font-size:14px; text-transform:uppercase;">
-          <button class="play-btn" id="promo-btn" style="margin-top:0; width:auto; padding:0 18px;" onclick="redeemPromo()">Активировать</button>
-        </div>
-        <div id="promo-msg" style="font-size:12px; margin-top:8px; min-height:16px; color:var(--text-muted);"></div>
-      </div>
-
-      <div class="card">
-        <div class="daily-grid" id="daily-grid"></div>
-        <button class="play-btn" id="daily-btn" onclick="claimDaily()" style="margin-top:12px;" disabled>Загрузка...</button>
-      </div>
-
-      <div class="ref-stats-grid">
-        <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;">
-          <div>Приглашено · нажми для списка</div>
-          <div class="val" id="ref-count-val">0 чел.</div>
-        </button>
-        <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;">
-          <div>Билеты выданы</div>
-          <div class="val" id="ref-approved-val">0 чел.</div>
-        </button>
-      </div>
-
-      <div class="card">
-        <div class="ref-link-box" id="ref-link-display">Загрузка ссылки...</div>
-        <button class="play-btn" style="margin-top:4px;" onclick="shareReferralLink()">🔗 Поделиться ссылкой</button>
-      </div>
-    </div>
-
-    <!-- СТРАНИЦА 5: ЗАДАНИЯ -->
-    <div class="page" id="page-tasks">
-      <div class="page-head"><div class="page-title">Задания</div></div>
-      <div id="tasks-box"><div class="inv-empty">Загрузка…</div></div>
-    </div>
+      <section class="profile-panel active" id="profile-panel-inventory">
+        <div class="profile-panel-title">🎒 Инвентарь</div><div class="card"><div id="my-gifts"><div class="inv-empty">Здесь появятся выпавшие подарки и NFT</div></div></div>
+        <div class="card" id="profile-promo-card"><div class="section-title" style="margin-top:0;">🎁 Промокод</div>
+          <div style="display:flex;gap:8px;"><input id="promo-input" type="text" maxlength="40" placeholder="Ваш код" autocomplete="off" autocapitalize="characters" style="flex:1;min-width:0;padding:11px 12px;border-radius:12px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.05);color:#fff;font-size:14px;text-transform:uppercase;">
+          <button class="play-btn" id="promo-btn" style="margin-top:0;width:auto;padding:0 18px;" onclick="redeemPromo()">Активировать</button></div>
+          <div id="promo-msg" style="font-size:12px;margin-top:8px;min-height:16px;color:var(--text-muted);"></div></div>
+        <div class="card"><div class="profile-panel-title">⭐ Ежедневная награда</div><div class="daily-grid" id="daily-grid"></div><button class="play-btn" id="daily-btn" onclick="claimDaily()" style="margin-top:12px;" disabled>Загрузка...</button></div>
+      </section>
+      <section class="profile-panel" id="profile-panel-referrals"><div class="profile-panel-title">👥 Реферальная система</div>
+        <div class="ref-stats-grid">
+          <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;"><div>Приглашено · нажми для списка</div><div class="val" id="ref-count-val">0 чел.</div></button>
+          <button class="ref-stat-card" type="button" onclick="openReferralsDetails()" style="border:0;background:var(--card-bg);cursor:pointer;width:100%;"><div>Билеты выданы</div><div class="val" id="ref-approved-val">0 чел.</div></button>
+        </div><div class="card"><div class="profile-panel-title">Твоя ссылка</div><div class="ref-link-box" id="ref-link-display">Загрузка ссылки...</div><button class="play-btn" style="margin-top:4px;" onclick="shareReferralLink()">🔗 Поделиться ссылкой</button></div>
+      </section>
+      <section class="profile-panel" id="profile-panel-tasks"><div class="profile-panel-title">✨ Задания</div><div id="tasks-box"><div class="inv-empty">Загрузка…</div></div></section>
+    </div></div>
 
   </div>
 
@@ -1525,7 +1521,6 @@
     <button class="tab-btn tint" id="tab-1" onclick="goToPage(1)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Кейсы</span></button>
     <button class="tab-btn" id="tab-2" onclick="goToPage(2)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Магазин</span></button>
     <button class="tab-btn tint" id="tab-3" onclick="goToPage(3)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Профиль</span></button>
-    <button class="tab-btn tint" id="tab-4" onclick="goToPage(4)"><img class="tab-ico" src="data:image/webp;base64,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" alt=""><span>Задания</span></button>
   </div>
 
   <div class="modal-overlay modal-center" id="referrals-modal" onclick="if(event.target===this)closeReferralsDetails()">
@@ -2048,7 +2043,7 @@
 
       const W = window.innerWidth;
       dragDx = dx;
-      if ((currentPage === 0 && dx > 0) || (currentPage === 4 && dx < 0)) dragDx = dx * 0.3;
+      if ((currentPage === 0 && dx > 0) || (currentPage === 3 && dx < 0)) dragDx = dx * 0.3;
       setSliderX(-currentPage * W + dragDx);
     }, { passive: true });
 
@@ -2063,7 +2058,7 @@
       const velocity = Math.abs(dragDx) / Math.max(1, Date.now() - dragStartT);
       const passed = Math.abs(dragDx) > W * 0.25 || velocity > 0.45;
       let target = currentPage;
-      if (passed && dragDx < 0 && currentPage < 4) target = currentPage + 1;
+      if (passed && dragDx < 0 && currentPage < 3) target = currentPage + 1;
       else if (passed && dragDx > 0 && currentPage > 0) target = currentPage - 1;
       dragDx = 0;
       goToPage(target);
@@ -2071,23 +2066,32 @@
     slider.addEventListener('touchend', endDrag, { passive: true });
     slider.addEventListener('touchcancel', endDrag, { passive: true });
 
+    function setProfileTab(name) {
+      ['inventory','referrals','tasks'].forEach(key => {
+        const panel=document.getElementById('profile-panel-'+key), tab=document.getElementById('profile-tab-'+key);
+        if(panel) panel.classList.toggle('active',key===name);
+        if(tab) tab.classList.toggle('active',key===name);
+      });
+      if(name==='tasks') loadTasks();
+      requestAnimationFrame(fitSliderHeight);
+    }
+
     function goToPage(pageIndex) {
       currentPage = pageIndex;
       setSliderX(-pageIndex * window.innerWidth);
       fitSliderHeight();
 
-      [0, 1, 2, 3, 4].forEach(i => {
+      [0, 1, 2, 3].forEach(i => {
         document.getElementById(`tab-${i}`).classList.toggle('active', pageIndex === i);
       });
       document.body.classList.toggle('on-shop', pageIndex === 2);
-      document.body.classList.toggle('on-ref', pageIndex === 3 || pageIndex === 4);
+      document.body.classList.toggle('on-ref', pageIndex === 3);
       syncBackButton();
       resetDemo();
       document.getElementById('live-feed-wrap').style.display = pageIndex <= 1 ? '' : 'none';
       if (pageIndex !== 0) crashStop(); else if (gameView === 'crash') crashStart();
       if (pageIndex === 1) { if (!casesData.length) loadCases(); loadDailyCase(); }
-      if (pageIndex === 3) loadGifts();
-      if (pageIndex === 4) loadTasks();
+      if (pageIndex === 3) { loadGifts(); loadTasks(); }
     }
 
     // ----- Хаб режимов: Lucky Buy / Кейсы -----
