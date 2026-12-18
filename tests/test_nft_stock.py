@@ -179,6 +179,9 @@ def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
             if is_nft:
                 counts[key] = rng.randint(0, 3)
         adjusted = database.stock_adjusted_prizes(prizes, counts)
+        if not adjusted:
+            assert all(p.get("is_nft") and counts.get(p.get("stock_key"), 0) == 0 for p in prizes)
+            continue
         assert sum(p["weight"] for p in adjusted) == 10000
         seen = {p["title"]: 0 for p in adjusted}
         for roll in range(10000):
