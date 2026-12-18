@@ -574,12 +574,31 @@ async def nft_stock_report_handler(message: types.Message):
         available = int(state.get("available", {}).get("n", 0))
         reserved = int(state.get("reserved", {}).get("n", 0))
         delivered = int(state.get("delivered", {}).get("n", 0))
+        spent = sum(float(state.get(st, {}).get("cost", 0) or 0) for st in ("available", "reserved", "delivered"))
         total_available += available
         total_reserved += reserved
         total_delivered += delivered
-        lines.append(f"• <b>{h(name)}</b> <code>{key}</code>: свободно {available}, у игроков {reserved}, выдано {delivered}")
+        lines.append(f"• <b>{h(name)}</b> <code>{key}</code>: свободно {available}, у игроков {reserved}, выдано {delivered} · закупка {spent:.2f} ₽")
     lines.append(f"\n<b>Итого:</b> свободно {total_available} · зарезервировано {total_reserved} · выдано {total_delivered}")
     await message.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("nftstockitems"))
+async def nft_stock_items_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    rows = database.nft_stock_items(30)
+    if not rows:
+        await message.answer("Склад пока пуст. Добавьте первый экземпляр: /nftadd")
+        return
+    lines = ["💠 <b>ПОСЛЕДНИЕ 30 ЭКЗЕМПЛЯРОВ</b>"]
+    for row in rows:
+        name = NFT_COLLECTION.get(row["stock_key"], (row["stock_key"], 0))[0]
+        lines.append(
+            f"#{row['id']} · <b>{h(name)}</b> · {h(row['status'])}\\n"
+            f"Asset: <code>{h(row['asset_ref'])}</code> · закупка {float(row['acquisition_cost']):.2f} ₽"
+        )
+    await message.answer("\\n".join(lines), parse_mode="HTML")
+
 
 @dp.message(Command("nftadd"))
 async def nft_stock_add_handler(message: types.Message):
