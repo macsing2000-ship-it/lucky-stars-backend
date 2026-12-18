@@ -1050,7 +1050,7 @@ def open_case_atomic(user_id: int, username: str, case_id: str, price: float,
                     cur.execute("""
                         SELECT id FROM nft_stock
                         WHERE stock_key = %s AND status = 'available'
-                        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
+                        ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
                     """, (prize["stock_key"],))
                     stock = cur.fetchone()
                     if not stock:
