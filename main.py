@@ -595,7 +595,7 @@ async def nft_stock_items_handler(message: types.Message):
         name = NFT_COLLECTION.get(row["stock_key"], (row["stock_key"], 0))[0]
         lines.append(
             f"#{row['id']} · <b>{h(name)}</b> · {h(row['status'])}\n"
-            f"Asset: <code>{h(row['asset_ref'])}</code> · закупка {float(row['acquisition_cost']):.2f} ₽"
+            f"Asset: <code>{h(str(row['asset_ref'])[:80])}</code> · закупка {float(row['acquisition_cost']):.2f} ₽"
         )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
