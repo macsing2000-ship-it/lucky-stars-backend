@@ -3214,11 +3214,7 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
         {"roll": roll, "prize": prize["title"], "stock_key": prize.get("stock_key")}
     )
 
-    # Дальше всё второстепенное: сбой здесь не должен ломать уже выданный приз
-    try:
-        database.log_case_open(req.user_id, req.username, case["id"], price, prize["type"], prize["title"], prize["value"])
-    except Exception as e:
-        logger.error(f"Ошибка лога кейса: {e}")
+    # Открытие и case_opens уже зафиксированы одной транзакцией в open_case_atomic.
 
     try:
         ref_id, ref_bonus = database.reward_referrer_on_bet(req.user_id, price, REF_PERCENT)
@@ -3403,11 +3399,10 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
     )
 
     try:
-        database.log_case_open(req.user_id, req.username, "daily", 0, prize["type"], prize["title"], prize["value"])
         if prize["type"] == "gift":
             database.log_live_drop(req.user_id, req.username, "case_win", prize["title"], prize["icon"])
     except Exception as e:
-        logger.error(f"Ошибка лога ежедневного кейса: {e}")
+        logger.error(f"Ошибка live-ленты ежедневного кейса: {e}")
 
     # Дорогой приз — сразу сообщаем админам, чтобы были готовы выдать
     if prize["type"] == "gift" and prize["value"] >= 100:
