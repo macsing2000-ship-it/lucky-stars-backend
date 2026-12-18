@@ -1,5 +1,6 @@
 import os
 import time
+import random
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -141,3 +142,46 @@ def test_expired_daily_nft_returns_to_available_stock():
     expired = database.expire_overdue_gifts(uid)
     assert len(expired) == 1
     assert _stock_status(stock_id)["status"] == "available"
+
+
+def test_zero_stock_failure_rolls_back_balance_and_case_history():
+    uid = _user_id()
+    _create_user(uid)
+    with pytest.raises(database.NoEligibleCasePrizes):
+        database.open_case_atomic(uid, f"player{uid}", "empty", 10, [_prize("missing_key")], 0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid,))
+            assert float(cur.fetchone()["balance"]) == 100.0
+            cur.execute("SELECT COUNT(*) AS n FROM case_opens WHERE user_id = %s AND case_id = 'empty'", (uid,))
+            assert cur.fetchone()["n"] == 0
+
+
+def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
+    rng = random.Random(20261218)
+    for _ in range(100):
+        prizes = []
+        counts = {}
+        for i in range(rng.randint(2, 30)):
+            is_nft = rng.choice([True, False])
+            key = f"key_{i}"
+            prizes.append({
+                "type": "gift" if is_nft else "rub",
+                "amount": 1,
+                "name": f"Prize {i}",
+                "title": f"Prize {i}",
+                "icon": "💠",
+                "weight": rng.randint(1, 2000),
+                "value": 1.0,
+                "is_nft": is_nft,
+                "stock_key": key if is_nft else None,
+            })
+            if is_nft:
+                counts[key] = rng.randint(0, 3)
+        adjusted = database.stock_adjusted_prizes(prizes, counts)
+        assert sum(p["weight"] for p in adjusted) == 10000
+        seen = {p["title"]: 0 for p in adjusted}
+        for roll in range(10000):
+            prize = database._pick_weighted_prize(adjusted, roll)
+            seen[prize["title"]] += 1
+        assert seen == {p["title"]: p["weight"] for p in adjusted}
