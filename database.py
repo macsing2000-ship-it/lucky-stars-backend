@@ -868,17 +868,23 @@ def get_daily_case_status(user_id: int):
     return {"can_open": True, "seconds_left": 0}
 
 def create_user_gift(user_id: int, name: str, icon: str, value: float, source: str = "free",
-                     image: str = None, ttl_hours: float = None) -> int:
-    """ttl_hours задаёт срок жизни подарка: NFT из ежедневного кейса сгорает, если его не вывели вовремя."""
+                     image: str = None, ttl_hours: float = None, stock_id: int = None,
+                     cursor=None) -> int:
+    """Создаёт подарок. Можно передать cursor, чтобы включить вставку в транзакцию открытия кейса."""
+    def _insert(cur):
+        cur.execute(
+            "INSERT INTO user_gifts (user_id, gift_name, icon, value_rub, source, image, expires_at, stock_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s, "
+            "CASE WHEN %s::float IS NULL THEN NULL ELSE NOW() + %s::float * INTERVAL '1 hour' END, %s) RETURNING id",
+            (user_id, name, icon, value, source, image, ttl_hours, ttl_hours, stock_id)
+        )
+        return int(cur.fetchone()["id"])
+
+    if cursor is not None:
+        return _insert(cursor)
     with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO user_gifts (user_id, gift_name, icon, value_rub, source, image, expires_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, "
-                "CASE WHEN %s::float IS NULL THEN NULL ELSE NOW() + %s::float * INTERVAL '1 hour' END) RETURNING id",
-                (user_id, name, icon, value, source, image, ttl_hours, ttl_hours)
-            )
-            gid = cursor.fetchone()["id"]
+        with conn.cursor() as cur:
+            gid = _insert(cur)
             conn.commit()
             return gid
 
@@ -1065,18 +1071,12 @@ def open_case_atomic(user_id: int, username: str, case_id: str, price: float,
                     if not stock:
                         raise NftStockRace("NFT закончился во время открытия")
                     stock_id = int(stock["id"])
-                cur.execute("""
-                    INSERT INTO user_gifts
-                        (user_id, gift_name, icon, value_rub, source, image, expires_at, stock_id)
-                    VALUES (%s, %s, %s, %s, %s, %s,
-                        CASE WHEN %s::float IS NULL THEN NULL ELSE NOW() + %s::float * INTERVAL '1 hour' END,
-                        %s)
-                    RETURNING id
-                """, (user_id, prize["name"], prize["icon"], prize["value"],
-                      "free" if daily else "paid", prize.get("image"),
-                      ttl_hours if daily and prize.get("conditions") else None,
-                      ttl_hours if daily and prize.get("conditions") else None, stock_id))
-                gift_id = int(cur.fetchone()["id"])
+                gift_id = create_user_gift(
+                    user_id, prize["name"], prize["icon"], prize["value"],
+                    source="free" if daily else "paid", image=prize.get("image"),
+                    ttl_hours=ttl_hours if daily and prize.get("conditions") else None,
+                    stock_id=stock_id, cursor=cur,
+                )
                 if stock_id is not None:
                     cur.execute("""
                         UPDATE nft_stock SET status = 'reserved', reserved_gift_id = %s, updated_at = NOW()
