@@ -1012,7 +1012,7 @@ def _pick_weighted_prize(prizes: list, roll: int) -> dict:
 
 def open_case_atomic(user_id: int, username: str, case_id: str, price: float,
                      prizes: list, roll: int, daily: bool = False,
-                     ttl_hours: float = None) -> dict:
+                     ttl_hours: float = None, fair_meta: dict = None) -> dict:
     """Claim/списание, stock snapshot, выбор, reserve, выдача и case_opens в одной транзакции."""
     if not 0 <= int(roll) < 10000:
         raise ValueError("roll должен быть в диапазоне 0..9999")
@@ -1101,6 +1101,26 @@ def open_case_atomic(user_id: int, username: str, case_id: str, price: float,
                   prize["type"], prize["title"], round(float(prize["value"]), 2)))
             cur.execute("SELECT balance, tickets FROM users WHERE user_id = %s", (user_id,))
             user = cur.fetchone()
+            if fair_meta:
+                fair_params = {
+                    "case": case_id,
+                    "effective_weights": [
+                        {"title": p["title"], "weight": p["weight"], "stock_key": p.get("stock_key")}
+                        for p in effective
+                    ],
+                }
+                fair_result = {
+                    "roll": int(roll), "prize": prize["title"], "stock_key": prize.get("stock_key")
+                }
+                cur.execute("""
+                    INSERT INTO fair_log (user_id, game, seed_hash, client_seed, nonce, params, result)
+                    VALUES (%s, 'cases', %s, %s, %s, %s, %s)
+                """, (
+                    user_id,
+                    hashlib.sha256(fair_meta["server_seed"].encode()).hexdigest(),
+                    fair_meta["client_seed"], fair_meta["nonce"],
+                    Json(fair_params), Json(fair_result),
+                ))
             conn.commit()
             return {
                 "prize": prize, "gift_id": gift_id, "payout_id": payout_id,
