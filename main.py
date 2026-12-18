@@ -3212,12 +3212,16 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
             req.user_id, req.username, case["id"], price, case["prizes"], roll, daily=False
         )
     except database.InsufficientCaseBalance:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "insufficient_balance"})
         raise HTTPException(status_code=400, detail="Недостаточно средств на балансе")
     except database.NoEligibleCasePrizes as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "no_eligible_prizes"})
         raise HTTPException(status_code=503, detail=str(e))
     except database.NftStockRace:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "stock_race"})
         raise HTTPException(status_code=409, detail="Остаток NFT изменился. Обновите кейс и попробуйте снова")
     except Exception as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "transaction_failed"})
         logger.error(f"Ошибка атомарного открытия кейса: {e}")
         raise HTTPException(status_code=500, detail="Не удалось открыть кейс, деньги не списаны")
 
@@ -3395,12 +3399,16 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
             daily=True, ttl_hours=NFT_CLAIM_HOURS
         )
     except database.DailyCaseUnavailable:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "already_claimed"})
         raise HTTPException(status_code=400, detail="Кейс уже открыт. Следующий будет доступен через 24 часа после открытия")
     except database.NoEligibleCasePrizes as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "no_eligible_prizes"})
         raise HTTPException(status_code=503, detail=str(e))
     except database.NftStockRace:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "stock_race"})
         raise HTTPException(status_code=409, detail="Остаток NFT изменился. Попробуйте снова")
     except Exception as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "transaction_failed"})
         logger.error(f"Ошибка атомарного открытия ежедневного кейса: {e}")
         raise HTTPException(status_code=500, detail="Не удалось открыть кейс, открытие не засчитано")
 
