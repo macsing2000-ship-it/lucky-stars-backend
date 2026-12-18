@@ -586,11 +586,11 @@ async def nft_stock_report_handler(message: types.Message):
 async def nft_stock_items_handler(message: types.Message):
     if not is_admin(message.from_user.id):
         return
-    rows = database.nft_stock_items(30)
+    rows = database.nft_stock_items(15)
     if not rows:
         await message.answer("Склад пока пуст. Добавьте первый экземпляр: /nftadd")
         return
-    lines = ["💠 <b>ПОСЛЕДНИЕ 30 ЭКЗЕМПЛЯРОВ</b>"]
+    lines = ["💠 <b>ПОСЛЕДНИЕ 15 ЭКЗЕМПЛЯРОВ</b>"]
     for row in rows:
         name = NFT_COLLECTION.get(row["stock_key"], (row["stock_key"], 0))[0]
         lines.append(
