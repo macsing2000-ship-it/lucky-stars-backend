@@ -3209,7 +3209,8 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
     roll = int(u * 10000)
     try:
         opened = database.open_case_atomic(
-            req.user_id, req.username, case["id"], price, case["prizes"], roll, daily=False
+            req.user_id, req.username, case["id"], price, case["prizes"], roll, daily=False,
+            fair_meta=fmeta
         )
     except database.InsufficientCaseBalance:
         fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "insufficient_balance"})
@@ -3228,14 +3229,7 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
     prize = opened["prize"]
     gift_id = opened["gift_id"]
     payout_id = opened["payout_id"]
-    fair_record(
-        fmeta, req.user_id, "cases",
-        {"case": req.case_id, "effective_weights": [
-            {"title": p["title"], "weight": p["weight"], "stock_key": p.get("stock_key")}
-            for p in opened["effective_prizes"]
-        ]},
-        {"roll": roll, "prize": prize["title"], "stock_key": prize.get("stock_key")}
-    )
+    # Успешный fair_log записан внутри той же транзакции, что и выдача приза.
 
     # Открытие и case_opens уже зафиксированы одной транзакцией в open_case_atomic.
 
@@ -3396,7 +3390,7 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
     try:
         opened = database.open_case_atomic(
             req.user_id, req.username, "daily", 0, DAILY_CASE["prizes"], roll,
-            daily=True, ttl_hours=NFT_CLAIM_HOURS
+            daily=True, ttl_hours=NFT_CLAIM_HOURS, fair_meta=fmeta
         )
     except database.DailyCaseUnavailable:
         fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "already_claimed"})
@@ -3416,14 +3410,7 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
     gift_id = opened["gift_id"]
     is_nft = bool(prize.get("is_nft"))
     has_cond = is_nft and bool(prize.get("conditions"))
-    fair_record(
-        fmeta, req.user_id, "cases",
-        {"case": "daily", "effective_weights": [
-            {"title": p["title"], "weight": p["weight"], "stock_key": p.get("stock_key")}
-            for p in opened["effective_prizes"]
-        ]},
-        {"roll": roll, "prize": prize["title"], "stock_key": prize.get("stock_key")}
-    )
+    # Успешный fair_log записан внутри той же транзакции, что и выдача приза.
 
     try:
         if prize["type"] == "gift":
