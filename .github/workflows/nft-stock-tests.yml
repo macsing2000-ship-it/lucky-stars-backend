@@ -37,5 +37,7 @@ jobs:
           pip install -r requirements.txt pytest
       - name: Compile application modules
         run: python -m py_compile main.py database.py
+      - name: Import application against CI PostgreSQL
+        run: python -c "import main; print('FastAPI startup import OK')"
       - name: Run PostgreSQL stock tests
         run: pytest -q tests/test_nft_stock.py
