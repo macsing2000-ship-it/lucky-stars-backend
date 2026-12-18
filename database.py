@@ -978,6 +978,15 @@ def nft_stock_summary() -> list:
             """)
             return [dict(r) for r in cur.fetchall()]
 
+def nft_stock_items(limit: int = 30) -> list:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, stock_key, asset_ref, acquisition_cost, status, reserved_gift_id, added_at
+                FROM nft_stock ORDER BY id DESC LIMIT %s
+            """, (max(1, min(int(limit), 100)),))
+            return [dict(r) for r in cur.fetchall()]
+
 def nft_stock_add(stock_key: str, asset_ref: str, acquisition_cost: float) -> int:
     asset_ref = (asset_ref or "").strip()
     if not stock_key or not asset_ref or len(asset_ref) > 512 or float(acquisition_cost) < 0:
