@@ -88,7 +88,10 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
 
     def open_for(uid):
         try:
-            return database.open_case_atomic(uid, f"player{uid}", "test", 10, prizes, 0)
+            return database.open_case_atomic(
+                uid, f"player{uid}", "test", 10, prizes, 0,
+                fair_meta={"server_seed": f"seed-{uid}", "client_seed": "test-client", "nonce": 0},
+            )
         except database.CaseOpenError as exc:
             return exc
 
@@ -111,6 +114,12 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid2,))
             b2 = float(cur.fetchone()["balance"])
     assert sorted([b1, b2]) == [90.0, 100.0]
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
+            assert cur.fetchone()["n"] == 1
+            cur.execute("SELECT result FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
+            assert cur.fetchone()["result"]["prize"] == "NFT test_key"
 
 
 def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivered():
