@@ -208,6 +208,23 @@ def init_db():
                     PRIMARY KEY (user_id, task_id)
                 );
             """)
+            # Физический склад NFT: одна строка = один реальный экземпляр.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS nft_stock (
+                    id BIGSERIAL PRIMARY KEY,
+                    stock_key TEXT NOT NULL,
+                    asset_ref TEXT NOT NULL UNIQUE,
+                    acquisition_cost NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (acquisition_cost >= 0),
+                    status TEXT NOT NULL DEFAULT 'available'
+                        CHECK (status IN ('available', 'reserved', 'delivered')),
+                    reserved_gift_id BIGINT,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_available ON nft_stock (stock_key, id) WHERE status = 'available';")
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_status_key ON nft_stock (stock_key, status);")
+
             # Инвентарь подарков из бесплатного кейса: owned -> requested -> delivered | sold
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS user_gifts (
@@ -225,6 +242,8 @@ def init_db():
             # NFT из ежедневного кейса: картинка и срок жизни (не вывел вовремя — приз сгорает)
             cursor.execute("ALTER TABLE user_gifts ADD COLUMN IF NOT EXISTS image TEXT;")
             cursor.execute("ALTER TABLE user_gifts ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;")
+            cursor.execute("ALTER TABLE user_gifts ADD COLUMN IF NOT EXISTS stock_id BIGINT REFERENCES nft_stock(id);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS user_gifts_stock_id ON user_gifts (stock_id) WHERE stock_id IS NOT NULL;")
             # Квалификация друга для вывода NFT: Telegram Premium + рейтинг (уровень) не ниже порога
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_premium BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tg_level INTEGER;")
@@ -849,17 +868,23 @@ def get_daily_case_status(user_id: int):
     return {"can_open": True, "seconds_left": 0}
 
 def create_user_gift(user_id: int, name: str, icon: str, value: float, source: str = "free",
-                     image: str = None, ttl_hours: float = None) -> int:
-    """ttl_hours задаёт срок жизни подарка: NFT из ежедневного кейса сгорает, если его не вывели вовремя."""
+                     image: str = None, ttl_hours: float = None, stock_id: int = None,
+                     cursor=None) -> int:
+    """Создаёт подарок. Можно передать cursor, чтобы включить вставку в транзакцию открытия кейса."""
+    def _insert(cur):
+        cur.execute(
+            "INSERT INTO user_gifts (user_id, gift_name, icon, value_rub, source, image, expires_at, stock_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s, "
+            "CASE WHEN %s::float IS NULL THEN NULL ELSE NOW() + %s::float * INTERVAL '1 hour' END, %s) RETURNING id",
+            (user_id, name, icon, value, source, image, ttl_hours, ttl_hours, stock_id)
+        )
+        return int(cur.fetchone()["id"])
+
+    if cursor is not None:
+        return _insert(cursor)
     with get_connection() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO user_gifts (user_id, gift_name, icon, value_rub, source, image, expires_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, "
-                "CASE WHEN %s::float IS NULL THEN NULL ELSE NOW() + %s::float * INTERVAL '1 hour' END) RETURNING id",
-                (user_id, name, icon, value, source, image, ttl_hours, ttl_hours)
-            )
-            gid = cursor.fetchone()["id"]
+        with conn.cursor() as cur:
+            gid = _insert(cur)
             conn.commit()
             return gid
 
@@ -868,16 +893,241 @@ def expire_overdue_gifts(user_id: int = None):
     """Сжигает просроченные подарки (owned -> expired). Возвращает список сгоревших."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_NFT_STOCK_LOCK_A, _NFT_STOCK_LOCK_B))
             q = ("UPDATE user_gifts SET status = 'expired' WHERE status = 'owned' "
                  "AND expires_at IS NOT NULL AND expires_at <= NOW()")
             args = ()
             if user_id is not None:
                 q += " AND user_id = %s"
                 args = (user_id,)
-            cursor.execute(q + " RETURNING id, user_id, gift_name, icon, value_rub", args)
+            cursor.execute(q + " RETURNING id, user_id, gift_name, icon, value_rub, stock_id", args)
             rows = [dict(r) for r in cursor.fetchall()]
+            stock_ids = [r["stock_id"] for r in rows if r.get("stock_id") is not None]
+            if stock_ids:
+                cursor.execute("""
+                    UPDATE nft_stock SET status = 'available', reserved_gift_id = NULL, updated_at = NOW()
+                    WHERE id = ANY(%s) AND status = 'reserved'
+                """, (stock_ids,))
             conn.commit()
             return rows
+
+
+# ---------------- Физический склад NFT и атомарное открытие кейсов ----------------
+
+class CaseOpenError(Exception):
+    pass
+
+class InsufficientCaseBalance(CaseOpenError):
+    pass
+
+class DailyCaseUnavailable(CaseOpenError):
+    pass
+
+class NoEligibleCasePrizes(CaseOpenError):
+    pass
+
+class NftStockRace(CaseOpenError):
+    pass
+
+# Advisory lock существует даже когда в таблице нет строк: защищает zero-stock гонки.
+_NFT_STOCK_LOCK_A = 724119
+_NFT_STOCK_LOCK_B = 31007
+
+def stock_adjusted_prizes(prizes: list, available_counts: dict) -> list:
+    """Исключает NFT без остатков и пропорционально перераспределяет их вес."""
+    eligible = [
+        dict(p) for p in prizes
+        if not p.get("is_nft") or int(available_counts.get(p.get("stock_key"), 0)) > 0
+    ]
+    if not eligible:
+        return []
+    source_total = sum(max(0, int(p.get("weight", 0))) for p in eligible)
+    if source_total <= 0:
+        return []
+    exact = [max(0, int(p.get("weight", 0))) * 10000 / source_total for p in eligible]
+    weights = [int(x) for x in exact]
+    remainder = 10000 - sum(weights)
+    order = sorted(range(len(exact)), key=lambda i: (exact[i] - weights[i], -i), reverse=True)
+    for i in order[:remainder]:
+        weights[i] += 1
+    out = []
+    for prize, weight in zip(eligible, weights):
+        if weight > 0:
+            prize["weight"] = weight
+            prize["chance"] = round(weight / 100, 2)
+            out.append(prize)
+    if sum(p["weight"] for p in out) != 10000:
+        total = sum(p["weight"] for p in out)
+        exact2 = [p["weight"] * 10000 / total for p in out]
+        base = [int(x) for x in exact2]
+        rem = 10000 - sum(base)
+        order2 = sorted(range(len(out)), key=lambda i: (exact2[i] - base[i], -i), reverse=True)
+        for i in order2[:rem]:
+            base[i] += 1
+        for p, w in zip(out, base):
+            p["weight"], p["chance"] = w, round(w / 100, 2)
+    return out
+
+def nft_stock_counts() -> dict:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT stock_key, COUNT(*) AS n FROM nft_stock WHERE status = 'available' GROUP BY stock_key")
+            return {r["stock_key"]: int(r["n"]) for r in cur.fetchall()}
+
+def nft_stock_summary() -> list:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT stock_key, status, COUNT(*) AS n,
+                       COALESCE(SUM(acquisition_cost), 0) AS cost
+                FROM nft_stock GROUP BY stock_key, status ORDER BY stock_key, status
+            """)
+            return [dict(r) for r in cur.fetchall()]
+
+def nft_stock_items(limit: int = 30) -> list:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, stock_key, asset_ref, acquisition_cost, status, reserved_gift_id, added_at
+                FROM nft_stock ORDER BY id DESC LIMIT %s
+            """, (max(1, min(int(limit), 100)),))
+            return [dict(r) for r in cur.fetchall()]
+
+def nft_stock_add(stock_key: str, asset_ref: str, acquisition_cost: float) -> int:
+    asset_ref = (asset_ref or "").strip()
+    if not stock_key or not asset_ref or len(asset_ref) > 512 or float(acquisition_cost) < 0:
+        raise ValueError("Некорректные данные NFT")
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_NFT_STOCK_LOCK_A, _NFT_STOCK_LOCK_B))
+            cur.execute("""
+                INSERT INTO nft_stock (stock_key, asset_ref, acquisition_cost)
+                VALUES (%s, %s, %s) RETURNING id
+            """, (stock_key, asset_ref, round(float(acquisition_cost), 2)))
+            stock_id = cur.fetchone()["id"]
+            conn.commit()
+            return int(stock_id)
+
+def _pick_weighted_prize(prizes: list, roll: int) -> dict:
+    acc = 0
+    for p in prizes:
+        acc += int(p["weight"])
+        if roll < acc:
+            return p
+    raise NoEligibleCasePrizes("Сумма весов кейса не равна 10 000")
+
+def open_case_atomic(user_id: int, username: str, case_id: str, price: float,
+                     prizes: list, roll: int, daily: bool = False,
+                     ttl_hours: float = None, fair_meta: dict = None) -> dict:
+    """Claim/списание, stock snapshot, выбор, reserve, выдача и case_opens в одной транзакции."""
+    if not 0 <= int(roll) < 10000:
+        raise ValueError("roll должен быть в диапазоне 0..9999")
+    clean_user = (username or "").strip().lstrip("@")
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_NFT_STOCK_LOCK_A, _NFT_STOCK_LOCK_B))
+            if daily:
+                today = msk_today()
+                cur.execute(
+                    "UPDATE users SET daily_case_at = NOW() WHERE user_id = %s AND ("
+                    "(daily_case_at IS NOT NULL AND daily_case_at <= NOW() - INTERVAL '24 hours') OR "
+                    "(daily_case_at IS NULL AND (daily_case_last IS NULL OR daily_case_last < %s))) RETURNING user_id",
+                    (user_id, today)
+                )
+                if cur.fetchone() is None:
+                    raise DailyCaseUnavailable("Ежедневный кейс уже открыт")
+            else:
+                cur.execute(
+                    "UPDATE users SET balance = balance - %s WHERE user_id = %s AND balance >= %s RETURNING balance",
+                    (round(float(price), 2), user_id, round(float(price), 2))
+                )
+                if cur.fetchone() is None:
+                    raise InsufficientCaseBalance("Недостаточно средств на балансе")
+
+            cur.execute("SELECT stock_key, COUNT(*) AS n FROM nft_stock WHERE status = 'available' GROUP BY stock_key")
+            counts = {r["stock_key"]: int(r["n"]) for r in cur.fetchall()}
+            effective = stock_adjusted_prizes(prizes, counts)
+            if not effective or sum(p["weight"] for p in effective) != 10000:
+                raise NoEligibleCasePrizes("Нет доступных призов для открытия")
+            prize = _pick_weighted_prize(effective, int(roll))
+            gift_id = None
+            payout_id = None
+
+            if prize["type"] == "rub":
+                cur.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s",
+                            (float(prize["amount"]), user_id))
+            elif prize["type"] == "tickets":
+                cur.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s",
+                            (int(prize["amount"]), user_id))
+            elif prize["type"] == "gift":
+                stock_id = None
+                if prize.get("is_nft"):
+                    cur.execute("""
+                        SELECT id FROM nft_stock
+                        WHERE stock_key = %s AND status = 'available'
+                        ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """, (prize["stock_key"],))
+                    stock = cur.fetchone()
+                    if not stock:
+                        raise NftStockRace("NFT закончился во время открытия")
+                    stock_id = int(stock["id"])
+                gift_id = create_user_gift(
+                    user_id, prize["name"], prize["icon"], prize["value"],
+                    source="free" if daily else "paid", image=prize.get("image"),
+                    ttl_hours=ttl_hours if daily and prize.get("conditions") else None,
+                    stock_id=stock_id, cursor=cur,
+                )
+                if stock_id is not None:
+                    cur.execute("""
+                        UPDATE nft_stock SET status = 'reserved', reserved_gift_id = %s, updated_at = NOW()
+                        WHERE id = %s AND status = 'available'
+                    """, (gift_id, stock_id))
+                    if cur.rowcount != 1:
+                        raise NftStockRace("Не удалось зарезервировать NFT")
+            elif prize["type"] == "stars":
+                cur.execute("""
+                    INSERT INTO payout_requests (user_id, username, recipient, stars, cost, status, kind)
+                    VALUES (%s, %s, %s, %s, %s, 'pending', 'case') RETURNING id
+                """, (user_id, clean_user, clean_user, int(prize["amount"]), round(float(price), 2)))
+                payout_id = int(cur.fetchone()["id"])
+            else:
+                raise ValueError("Неизвестный тип приза")
+
+            cur.execute("""
+                INSERT INTO case_opens
+                    (user_id, username, case_id, cost, prize_type, prize_title, prize_value)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (user_id, clean_user, case_id, round(float(price), 2),
+                  prize["type"], prize["title"], round(float(prize["value"]), 2)))
+            cur.execute("SELECT balance, tickets FROM users WHERE user_id = %s", (user_id,))
+            user = cur.fetchone()
+            if fair_meta:
+                fair_params = {
+                    "case": case_id,
+                    "effective_weights": [
+                        {"title": p["title"], "weight": p["weight"], "stock_key": p.get("stock_key")}
+                        for p in effective
+                    ],
+                }
+                fair_result = {
+                    "roll": int(roll), "prize": prize["title"], "stock_key": prize.get("stock_key")
+                }
+                cur.execute("""
+                    INSERT INTO fair_log (user_id, game, seed_hash, client_seed, nonce, params, result)
+                    VALUES (%s, 'cases', %s, %s, %s, %s, %s)
+                """, (
+                    user_id,
+                    hashlib.sha256(fair_meta["server_seed"].encode()).hexdigest(),
+                    fair_meta["client_seed"], fair_meta["nonce"],
+                    Json(fair_params), Json(fair_result),
+                ))
+            conn.commit()
+            return {
+                "prize": prize, "gift_id": gift_id, "payout_id": payout_id,
+                "balance": round(float(user["balance"]), 2), "tickets": int(user["tickets"]),
+                "effective_prizes": effective, "stock_counts": counts,
+            }
+
 
 _GIFT_COLS = ("id, gift_name, icon, value_rub, status, source, image, "
               "CASE WHEN expires_at IS NULL THEN NULL "
@@ -923,16 +1173,24 @@ def take_gift(gift_id: int, from_status: str, to_status: str, user_id: int = Non
             if user_id is None:
                 cursor.execute(
                     "UPDATE user_gifts SET status = %s WHERE id = %s AND status = %s" + alive +
-                    " RETURNING id, user_id, gift_name, icon, value_rub",
+                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id",
                     (to_status, gift_id, from_status)
                 )
             else:
                 cursor.execute(
                     "UPDATE user_gifts SET status = %s WHERE id = %s AND user_id = %s AND status = %s" + alive +
-                    " RETURNING id, user_id, gift_name, icon, value_rub",
+                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id",
                     (to_status, gift_id, user_id, from_status)
                 )
             row = cursor.fetchone()
+            if row and to_status == "delivered" and row.get("stock_id") is not None:
+                cursor.execute("""
+                    UPDATE nft_stock SET status = 'delivered', updated_at = NOW()
+                    WHERE id = %s AND status = 'reserved' AND reserved_gift_id = %s
+                """, (row["stock_id"], gift_id))
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    return None
             conn.commit()
             return dict(row) if row else None
 

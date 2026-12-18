@@ -201,7 +201,7 @@ def _nft_item(key, w, conditions=True):
     conditions=False: для платных кейсов, где NFT выдаётся без условий."""
     n, g = NFT_COLLECTION[key]
     return {"type": "gift", "name": n, "icon": "💠", "value": round(g * GRAM_RATE_RUB, 2), "weight": w,
-            "image": f"/static/nft/{key}.webp", "is_nft": True, "conditions": conditions}
+            "image": f"/static/nft/{key}.webp", "is_nft": True, "stock_key": key, "conditions": conditions}
 
 def _nft_all(w, conditions=True):
     return [_nft_item(k, w, conditions) for k in NFT_COLLECTION]
@@ -299,7 +299,7 @@ def _normalize_prizes(cfg_prizes: list, price: float = 0) -> list:
             val = _prize_value_rub(p["type"], p["amount"])
             title, icon, amount = _prize_title(p["type"], p["amount"]), _prize_icon(p["type"], p["amount"]), p["amount"]
         out.append({
-            "type": p["type"], "amount": amount, "name": p.get("name"), "weight": p["weight"], "image": p.get("image"), "is_nft": bool(p.get("is_nft")), "conditions": bool(p.get("conditions")),
+            "type": p["type"], "amount": amount, "name": p.get("name"), "weight": p["weight"], "image": p.get("image"), "is_nft": bool(p.get("is_nft")), "stock_key": p.get("stock_key"), "conditions": bool(p.get("conditions")),
             "chance": round(p["weight"] / 100, 2), "title": title, "icon": icon, "value": round(val, 2),
             "rarity": _rarity(val, price) if price else _rarity_abs(val),
         })
@@ -555,6 +555,78 @@ async def send_stars_via_starsflow(recipient: str, amount: int) -> tuple:
     if status >= 500:
         return False, f"Код {status}: {response.text[:300]}", True
     return False, f"Код {status}: {response.text[:300]}", False
+
+
+# ----------------- УПРАВЛЕНИЕ ФИЗИЧЕСКИМ СКЛАДОМ NFT -----------------
+
+@dp.message(Command("nftstock"))
+async def nft_stock_report_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    rows = database.nft_stock_summary()
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["stock_key"], {})[row["status"]] = row
+    lines = ["💠 <b>ФИЗИЧЕСКИЙ СКЛАД NFT</b>"]
+    total_available = total_reserved = total_delivered = 0
+    for key, (name, _grams) in NFT_COLLECTION.items():
+        state = grouped.get(key, {})
+        available = int(state.get("available", {}).get("n", 0))
+        reserved = int(state.get("reserved", {}).get("n", 0))
+        delivered = int(state.get("delivered", {}).get("n", 0))
+        spent = sum(float(state.get(st, {}).get("cost", 0) or 0) for st in ("available", "reserved", "delivered"))
+        total_available += available
+        total_reserved += reserved
+        total_delivered += delivered
+        lines.append(f"• <b>{h(name)}</b> <code>{key}</code>: свободно {available}, у игроков {reserved}, выдано {delivered} · закупка {spent:.2f} ₽")
+    lines.append(f"\n<b>Итого:</b> свободно {total_available} · зарезервировано {total_reserved} · выдано {total_delivered}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+@dp.message(Command("nftstockitems"))
+async def nft_stock_items_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    rows = database.nft_stock_items(15)
+    if not rows:
+        await message.answer("Склад пока пуст. Добавьте первый экземпляр: /nftadd")
+        return
+    lines = ["💠 <b>ПОСЛЕДНИЕ 15 ЭКЗЕМПЛЯРОВ</b>"]
+    for row in rows:
+        name = NFT_COLLECTION.get(row["stock_key"], (row["stock_key"], 0))[0]
+        lines.append(
+            f"#{row['id']} · <b>{h(name)}</b> · {h(row['status'])}\n"
+            f"Asset: <code>{h(str(row['asset_ref'])[:80])}</code> · закупка {float(row['acquisition_cost']):.2f} ₽"
+        )
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("nftadd"))
+async def nft_stock_add_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=3)
+    if len(parts) != 4:
+        await message.answer("Формат: <code>/nftadd stock_key asset_ref закупка_в_₽</code>\nКлючи можно посмотреть командой /nftstock.", parse_mode="HTML")
+        return
+    _cmd, key, asset_ref, cost_raw = parts
+    if key not in NFT_COLLECTION:
+        await message.answer("Неизвестный stock_key. Проверьте /nftstock.")
+        return
+    try:
+        cost = float(cost_raw.replace(",", "."))
+        if not math.isfinite(cost) or cost < 0:
+            raise ValueError()
+        stock_id = database.nft_stock_add(key, asset_ref, cost)
+    except Exception as e:
+        logger.warning(f"nftadd rejected: {e}")
+        await message.answer("Не удалось добавить NFT: проверьте уникальность asset_ref и сумму закупки.")
+        return
+    await message.answer(
+        f"✅ NFT добавлен на склад\nID: <code>{stock_id}</code>\n"
+        f"Тип: <b>{h(NFT_COLLECTION[key][0])}</b> (<code>{key}</code>)\n"
+        f"Asset: <code>{h(asset_ref)}</code>\nЗакупка: <b>{cost:.2f} ₽</b>",
+        parse_mode="HTML"
+    )
 
 
 # ----------------- ОБРАБОТКА ПОКУПОК ИЗ МАГАЗИНА (ПОДАРКИ) -----------------
@@ -3101,15 +3173,17 @@ PUBLIC_PRIZE_KEYS = ("type", "amount", "title", "icon", "chance", "rarity", "val
 
 @app.get("/api/cases")
 def list_cases():
-    """Витрина кейсов: цена, содержимое и шанс каждого приза (веса не отдаём, только проценты)."""
-    return [
-        {
+    """Витрина кейсов с актуальными шансами с учётом физического остатка NFT."""
+    counts = database.nft_stock_counts()
+    out = []
+    for c in ACTIVE_CASES.values():
+        prizes = database.stock_adjusted_prizes(c["prizes"], counts)
+        out.append({
             "id": c["id"], "title": c["title"], "icon": c["icon"], "price": c["price"],
             "badge": c["badge"], "theme": c["theme"],
-            "prizes": [{k: p[k] for k in PUBLIC_PRIZE_KEYS} for p in c["prizes"]],
-        }
-        for c in ACTIVE_CASES.values()
-    ]
+            "prizes": [{k: p[k] for k in PUBLIC_PRIZE_KEYS} for p in prizes],
+        })
+    return out
 
 
 class CaseOpenRequest(BaseModel):
@@ -3130,43 +3204,34 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
     database.get_or_create_user(req.user_id, req.username)
     price = round(float(case["price"]), 2)
 
-    # Атомарное списание: параллельные запросы не уведут баланс в минус
-    if database.try_spend_balance(req.user_id, price) is None:
-        raise HTTPException(status_code=400, detail="Недостаточно средств на балансе")
-
     stream, fmeta = fair_begin(req.user_id, "cases")
     u = next(stream)
-    prize = _pick_prize(case, u)
-    fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": int(u * 10000), "prize": prize["title"]})
-    payout_id = None
-    gift_id = None
+    roll = int(u * 10000)
     try:
-        if prize["type"] == "rub":
-            database.update_user_balance(req.user_id, float(prize["amount"]))
-        elif prize["type"] == "tickets":
-            database.add_user_tickets(req.user_id, int(prize["amount"]))
-        elif prize["type"] == "gift":  # подарок в инвентарь игрока (из платного кейса: без условий вывода)
-            gift_id = database.create_user_gift(req.user_id, prize["name"], prize["icon"], prize["value"], source="paid", image=prize.get("image"))
-        else:  # stars -> заявка в ту же очередь выплат, что и выигрыши рулетки
-            with database.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        INSERT INTO payout_requests (user_id, username, recipient, stars, cost, status, kind)
-                        VALUES (%s, %s, %s, %s, %s, 'pending', 'case') RETURNING id;
-                    """, (req.user_id, req.username, req.username.lstrip("@"), prize["amount"], price))
-                    row = cur.fetchone()
-                    payout_id = row["id"] if isinstance(row, dict) else row[0]
-                    conn.commit()
+        opened = database.open_case_atomic(
+            req.user_id, req.username, case["id"], price, case["prizes"], roll, daily=False,
+            fair_meta=fmeta
+        )
+    except database.InsufficientCaseBalance:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "insufficient_balance"})
+        raise HTTPException(status_code=400, detail="Недостаточно средств на балансе")
+    except database.NoEligibleCasePrizes as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "no_eligible_prizes"})
+        raise HTTPException(status_code=503, detail=str(e))
+    except database.NftStockRace:
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "stock_race"})
+        raise HTTPException(status_code=409, detail="Остаток NFT изменился. Обновите кейс и попробуйте снова")
     except Exception as e:
-        logger.error(f"Ошибка выдачи приза кейса: {e}")
-        database.update_user_balance(req.user_id, price)  # возвращаем деньги
-        raise HTTPException(status_code=500, detail="Не удалось открыть кейс, деньги возвращены")
+        fair_record(fmeta, req.user_id, "cases", {"case": req.case_id}, {"roll": roll, "error": "transaction_failed"})
+        logger.error(f"Ошибка атомарного открытия кейса: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось открыть кейс, деньги не списаны")
 
-    # Дальше всё второстепенное: сбой здесь не должен ломать уже выданный приз
-    try:
-        database.log_case_open(req.user_id, req.username, case["id"], price, prize["type"], prize["title"], prize["value"])
-    except Exception as e:
-        logger.error(f"Ошибка лога кейса: {e}")
+    prize = opened["prize"]
+    gift_id = opened["gift_id"]
+    payout_id = opened["payout_id"]
+    # Успешный fair_log записан внутри той же транзакции, что и выдача приза.
+
+    # Открытие и case_opens уже зафиксированы одной транзакцией в open_case_atomic.
 
     try:
         ref_id, ref_bonus = database.reward_referrer_on_bet(req.user_id, price, REF_PERCENT)
@@ -3220,14 +3285,13 @@ async def open_case(req: CaseOpenRequest, x_telegram_init_data: str = Header(def
             except Exception:
                 pass
 
-    updated_user = database.get_or_create_user(req.user_id)
     return {
         "success": True, "gift_id": gift_id,
         "prize": {**{k: prize[k] for k in ("type", "amount", "title", "icon", "rarity")},
                   "image": prize.get("image"), "is_nft": bool(prize.get("is_nft")), "conditions": False},
         "price": price,
-        "new_balance": round(updated_user["balance"], 2),
-        "new_tickets": updated_user["tickets"],
+        "new_balance": opened["balance"],
+        "new_tickets": opened["tickets"],
     }
 
 
@@ -3300,9 +3364,11 @@ def daily_case_info(user_id: int, x_telegram_init_data: str = Header(default="")
         raise HTTPException(status_code=503, detail="Ежедневный кейс временно недоступен")
     database.get_or_create_user(user_id)
     st = database.get_daily_case_status(user_id)
+    counts = database.nft_stock_counts()
+    prizes = database.stock_adjusted_prizes(DAILY_CASE["prizes"], counts)
     return {
         "title": DAILY_CASE["title"], "icon": DAILY_CASE["icon"],
-        "prizes": [{k: p[k] for k in PUBLIC_PRIZE_KEYS} for p in DAILY_CASE["prizes"]],
+        "prizes": [{k: p[k] for k in PUBLIC_PRIZE_KEYS} for p in prizes],
         "can_open": st["can_open"], "seconds_left": st["seconds_left"],
     }
 
@@ -3318,38 +3384,39 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
         raise HTTPException(status_code=503, detail="Ежедневный кейс временно недоступен")
     database.get_or_create_user(req.user_id, req.username)
 
-    # Атомарно занимаем открытие на сегодня: два параллельных запроса не выдадут два приза
-    if not database.claim_daily_case(req.user_id):
-        raise HTTPException(status_code=400, detail="Кейс уже открыт. Следующий будет доступен через 24 часа после открытия")
-
     stream, fmeta = fair_begin(req.user_id, "cases")
     u = next(stream)
-    prize = _pick_prize(DAILY_CASE, u)
-    fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": int(u * 10000), "prize": prize["title"]})
-    is_nft = bool(prize.get("is_nft"))
-    has_cond = is_nft and bool(prize.get("conditions"))   # условия и срок только у NFT из бесплатного кейса
-    gift_id = None
+    roll = int(u * 10000)
     try:
-        if prize["type"] == "rub":
-            database.update_user_balance(req.user_id, float(prize["amount"]))
-        elif prize["type"] == "tickets":
-            database.add_user_tickets(req.user_id, int(prize["amount"]))
-        else:
-            gift_id = database.create_user_gift(
-                req.user_id, prize["name"], prize["icon"], prize["value"],
-                image=prize.get("image"), ttl_hours=NFT_CLAIM_HOURS if has_cond else None
-            )
+        opened = database.open_case_atomic(
+            req.user_id, req.username, "daily", 0, DAILY_CASE["prizes"], roll,
+            daily=True, ttl_hours=NFT_CLAIM_HOURS, fair_meta=fmeta
+        )
+    except database.DailyCaseUnavailable:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "already_claimed"})
+        raise HTTPException(status_code=400, detail="Кейс уже открыт. Следующий будет доступен через 24 часа после открытия")
+    except database.NoEligibleCasePrizes as e:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "no_eligible_prizes"})
+        raise HTTPException(status_code=503, detail=str(e))
+    except database.NftStockRace:
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "stock_race"})
+        raise HTTPException(status_code=409, detail="Остаток NFT изменился. Попробуйте снова")
     except Exception as e:
-        logger.error(f"Ошибка выдачи приза ежедневного кейса: {e}")
-        database.release_daily_case(req.user_id)
-        raise HTTPException(status_code=500, detail="Не удалось открыть кейс, попробуйте ещё раз")
+        fair_record(fmeta, req.user_id, "cases", {"case": "daily"}, {"roll": roll, "error": "transaction_failed"})
+        logger.error(f"Ошибка атомарного открытия ежедневного кейса: {e}")
+        raise HTTPException(status_code=500, detail="Не удалось открыть кейс, открытие не засчитано")
+
+    prize = opened["prize"]
+    gift_id = opened["gift_id"]
+    is_nft = bool(prize.get("is_nft"))
+    has_cond = is_nft and bool(prize.get("conditions"))
+    # Успешный fair_log записан внутри той же транзакции, что и выдача приза.
 
     try:
-        database.log_case_open(req.user_id, req.username, "daily", 0, prize["type"], prize["title"], prize["value"])
         if prize["type"] == "gift":
             database.log_live_drop(req.user_id, req.username, "case_win", prize["title"], prize["icon"])
     except Exception as e:
-        logger.error(f"Ошибка лога ежедневного кейса: {e}")
+        logger.error(f"Ошибка live-ленты ежедневного кейса: {e}")
 
     # Дорогой приз — сразу сообщаем админам, чтобы были готовы выдать
     if prize["type"] == "gift" and prize["value"] >= 100:
@@ -3376,12 +3443,11 @@ async def open_daily_case(req: DailyCaseOpenRequest, x_telegram_init_data: str =
         except Exception:
             pass
 
-    u = database.get_or_create_user(req.user_id)
     return {
         "success": True, "gift_id": gift_id,
         "prize": {**{k: prize[k] for k in ("type", "amount", "title", "icon", "rarity")},
                   "image": prize.get("image"), "is_nft": is_nft, "conditions": has_cond},
-        "new_balance": round(u["balance"], 2), "new_tickets": u["tickets"],
+        "new_balance": opened["balance"], "new_tickets": opened["tickets"],
     }
 
 
