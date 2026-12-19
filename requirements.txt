@@ -4,3 +4,4 @@ pydantic
 aiogram
 httpx
 psycopg2-binary
+telethon>=1.45,<2
