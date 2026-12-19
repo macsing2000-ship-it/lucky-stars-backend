@@ -10,7 +10,7 @@ import os
 logger = logging.getLogger(__name__)
 
 
-async def start_nft_mtproto_listener():
+async def start_nft_mtproto_listener(bot=None):
     api_id = (os.getenv("TG_API_ID") or "").strip()
     api_hash = (os.getenv("TG_API_HASH") or "").strip()
     session = (os.getenv("TG_SESSION") or "").strip()
@@ -87,6 +87,11 @@ async def start_nft_mtproto_listener():
                 logger.info("Duplicate Telegram gift event ignored: deposit_id=%s", result.get("id"))
             elif result.get("status") == "credited":
                 logger.info("Telegram gift credited: deposit_id=%s user_gift_id=%s", result.get("id"), result.get("user_gift_id"))
+                if bot and sender_id is not None:
+                    try:
+                        await bot.send_message(sender_id, f"💠 Ваш Telegram-подарок «{title}» получен и добавлен в инвентарь Lucky Stars.")
+                    except Exception:
+                        logger.info("Could not notify sender about credited NFT gift (user_id=%s)", sender_id)
             else:
                 logger.warning("Telegram gift queued for admin review: deposit_id=%s", result.get("id"))
         except Exception:
