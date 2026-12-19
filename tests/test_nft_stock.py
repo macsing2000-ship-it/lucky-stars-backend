@@ -223,8 +223,9 @@ def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
     _create_user(uid)
     asset = f"telegram-gift-review-{uid}"
     pending = database.register_nft_deposit(
-        asset, sender_user_id=None, sender_username="unknown_sender",
+        asset, sender_user_id=uid + 100000, sender_username="unknown_sender",
         gift_name="Telegram NFT", value_rub=100.0,
+        raw_metadata={"sender_user_id": uid + 100000},
     )
     assert pending["status"] == "review"
     assert pending["user_gift_id"] is None
