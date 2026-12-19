@@ -37,6 +37,8 @@ jobs:
           pip install -r requirements.txt pytest
       - name: Compile application modules
         run: python -m py_compile main.py database.py nft_mtproto.py
+      - name: Verify Telethon collectible gift update types
+        run: python -c "from telethon import events, types; assert hasattr(events, 'Raw'); assert hasattr(types, 'MessageService'); assert hasattr(types, 'MessageActionStarGiftUnique'); print('MTProto collectible gift types OK')"
       - name: Import application against CI PostgreSQL
         run: python -c "import main; print('FastAPI startup import OK')"
       - name: Run PostgreSQL stock tests
