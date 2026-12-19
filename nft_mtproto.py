@@ -38,7 +38,8 @@ async def start_nft_mtproto_listener(bot=None):
         if not isinstance(peer, types.PeerUser):
             return
         action = getattr(message, "action", None)
-        if not isinstance(action, (types.MessageActionStarGift, types.MessageActionStarGiftUnique)):
+        # Зачисляем только коллекционные NFT (Unique). Обычные Telegram-подарки не считаются NFT-депозитом.
+        if not isinstance(action, types.MessageActionStarGiftUnique):
             return
 
         gift = getattr(action, "gift", None)
