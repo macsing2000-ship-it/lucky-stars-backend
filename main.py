@@ -82,6 +82,7 @@ except Exception as e:
 
 # Конфигурация из переменных окружения
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+NFT_MT_PROTO_ACTIVE = False
 STARSFLOW_TOKEN = os.getenv("STARSFLOW_TOKEN", "").strip()
 
 # Канал для вывода выигрышей (задай в Render или оставь ID)
@@ -1908,6 +1909,7 @@ async def on_my_chat_member(event: ChatMemberUpdated):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global NFT_MT_PROTO_ACTIVE
     if bot:
         try:
             await bot.set_webhook(
@@ -1930,7 +1932,9 @@ async def lifespan(app: FastAPI):
     try:
         from nft_mtproto import start_nft_mtproto_listener
         mtproto_client = await start_nft_mtproto_listener(bot=bot)
+        NFT_MT_PROTO_ACTIVE = mtproto_client is not None
     except Exception as e:
+        NFT_MT_PROTO_ACTIVE = False
         logger.error(f"NFT MTProto listener не запущен: {e}")
     reminder_task = asyncio.create_task(reminder_loop()) if bot else None
     nft_task = asyncio.create_task(nft_expiry_loop())
@@ -1949,6 +1953,7 @@ async def lifespan(app: FastAPI):
     nft_task.cancel()
     if mtproto_client:
         await mtproto_client.disconnect()
+    NFT_MT_PROTO_ACTIVE = False
     if bot:
         await bot.session.close()
 
@@ -1996,6 +2001,11 @@ def serve_bg():
     if os.path.exists("bg.jpg"):
         return FileResponse("bg.jpg")
     raise HTTPException(status_code=404, detail="bg.jpg не найден")
+
+@app.get("/api/nft-deposit/status")
+def nft_deposit_status():
+    return {"enabled": bool(NFT_MT_PROTO_ACTIVE), "recipient": "@relayerluckystars"}
+
 
 @app.get("/webhook")
 def webhook_check():
