@@ -224,6 +224,28 @@ def init_db():
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_available ON nft_stock (stock_key, id) WHERE status = 'available';")
             cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_status_key ON nft_stock (stock_key, status);")
+            # Входящие NFT от игроков: asset_ref уникален, чтобы один Telegram-подарок нельзя было зачислить дважды.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS nft_deposits (
+                    id BIGSERIAL PRIMARY KEY,
+                    asset_ref TEXT NOT NULL UNIQUE,
+                    sender_user_id BIGINT REFERENCES users(user_id),
+                    sender_username TEXT,
+                    stock_key TEXT,
+                    gift_name TEXT NOT NULL,
+                    icon TEXT NOT NULL DEFAULT '💠',
+                    value_rub NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'review'
+                        CHECK (status IN ('review', 'credited', 'rejected')),
+                    user_gift_id BIGINT REFERENCES user_gifts(id),
+                    raw_metadata JSONB,
+                    review_note TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    credited_at TIMESTAMP
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_sender ON nft_deposits (sender_user_id, id DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_review ON nft_deposits (id) WHERE status = 'review';")
 
             # Инвентарь подарков из бесплатного кейса: owned -> requested -> delivered | sold
             cursor.execute("""
@@ -1023,6 +1045,76 @@ def nft_stock_add(stock_key: str, asset_ref: str, acquisition_cost: float) -> in
                             (stock_id, int(pending["id"])))
             conn.commit()
             return stock_id
+
+def register_nft_deposit(asset_ref: str, sender_user_id: int = None, sender_username: str = None,
+                         stock_key: str = None, gift_name: str = "Telegram NFT", icon: str = "💠",
+                         value_rub: float = 0, image: str = None, raw_metadata: dict = None) -> dict:
+    """Регистрирует входящий Telegram NFT идемпотентно. Неизвестный отправитель остаётся на ручной проверке."""
+    asset_ref = (asset_ref or "").strip()
+    if not asset_ref or len(asset_ref) > 512:
+        raise ValueError("Некорректный идентификатор NFT")
+    if value_rub < 0:
+        raise ValueError("Стоимость NFT не может быть отрицательной")
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, status, user_gift_id FROM nft_deposits WHERE asset_ref = %s FOR UPDATE", (asset_ref,))
+            existing = cur.fetchone()
+            if existing:
+                conn.commit()
+                return {"duplicate": True, "id": int(existing["id"]), "status": existing["status"], "user_gift_id": existing["user_gift_id"]}
+            status = "review" if sender_user_id is None else "credited"
+            cur.execute("""
+                INSERT INTO nft_deposits
+                    (asset_ref, sender_user_id, sender_username, stock_key, gift_name, icon, value_rub, status, raw_metadata, credited_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s = 'credited' THEN NOW() ELSE NULL END)
+                RETURNING id
+            """, (asset_ref, sender_user_id, (sender_username or "").strip().lstrip("@") or None,
+                  stock_key, gift_name, icon, round(float(value_rub), 2), status,
+                  Json(raw_metadata) if raw_metadata is not None else None, status))
+            deposit_id = int(cur.fetchone()["id"])
+            gift_id = None
+            if sender_user_id is not None:
+                gift_id = create_user_gift(sender_user_id, gift_name, icon, value_rub,
+                                           source="user_deposit", image=image, cursor=cur)
+                cur.execute("UPDATE nft_deposits SET user_gift_id = %s WHERE id = %s", (gift_id, deposit_id))
+            conn.commit()
+            return {"duplicate": False, "id": deposit_id, "status": status, "user_gift_id": gift_id}
+
+
+def list_nft_deposits(status: str = None, limit: int = 50) -> list:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if status:
+                cur.execute("SELECT * FROM nft_deposits WHERE status = %s ORDER BY id DESC LIMIT %s", (status, max(1, min(int(limit), 100))))
+            else:
+                cur.execute("SELECT * FROM nft_deposits ORDER BY id DESC LIMIT %s", (max(1, min(int(limit), 100)),))
+            return [dict(row) for row in cur.fetchall()]
+
+
+def approve_nft_deposit(deposit_id: int, user_id: int) -> dict:
+    """Однократно зачисляет находящийся на проверке подарок указанному игроку."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM nft_deposits WHERE id = %s FOR UPDATE", (deposit_id,))
+            row = cur.fetchone()
+            if not row or row["status"] != "review":
+                conn.rollback()
+                return None
+            cur.execute("SELECT user_id FROM users WHERE user_id = %s", (user_id,))
+            if not cur.fetchone():
+                conn.rollback()
+                return None
+            gift_id = create_user_gift(user_id, row["gift_name"], row["icon"], float(row["value_rub"]),
+                                       source="user_deposit", cursor=cur)
+            cur.execute("""UPDATE nft_deposits SET sender_user_id = %s, user_gift_id = %s,
+                           status = 'credited', credited_at = NOW() WHERE id = %s AND status = 'review'""",
+                        (user_id, gift_id, deposit_id))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return None
+            conn.commit()
+            return {"id": deposit_id, "user_gift_id": gift_id, "user_id": user_id}
+
 
 def _pick_weighted_prize(prizes: list, roll: int) -> dict:
     acc = 0
