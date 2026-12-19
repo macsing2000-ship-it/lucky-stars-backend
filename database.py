@@ -1005,6 +1005,18 @@ def nft_stock_summary() -> list:
             """)
             return [dict(r) for r in cur.fetchall()]
 
+def list_pending_nft_gifts(limit: int = 50) -> list:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, user_id, gift_name, stock_key, status, created_at
+                FROM user_gifts
+                WHERE stock_key IS NOT NULL AND stock_id IS NULL AND status IN ('owned', 'requested')
+                ORDER BY id LIMIT %s
+            """, (max(1, min(int(limit), 100)),))
+            return [dict(row) for row in cur.fetchall()]
+
+
 def nft_stock_items(limit: int = 30) -> list:
     with get_connection() as conn:
         with conn.cursor() as cur:
