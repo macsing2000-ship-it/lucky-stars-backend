@@ -224,28 +224,6 @@ def init_db():
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_available ON nft_stock (stock_key, id) WHERE status = 'available';")
             cursor.execute("CREATE INDEX IF NOT EXISTS nft_stock_status_key ON nft_stock (stock_key, status);")
-            # Входящие NFT от игроков: asset_ref уникален, чтобы один Telegram-подарок нельзя было зачислить дважды.
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS nft_deposits (
-                    id BIGSERIAL PRIMARY KEY,
-                    asset_ref TEXT NOT NULL UNIQUE,
-                    sender_user_id BIGINT REFERENCES users(user_id),
-                    sender_username TEXT,
-                    stock_key TEXT,
-                    gift_name TEXT NOT NULL,
-                    icon TEXT NOT NULL DEFAULT '💠',
-                    value_rub NUMERIC(12, 2) NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'review'
-                        CHECK (status IN ('review', 'credited', 'rejected')),
-                    user_gift_id BIGINT REFERENCES user_gifts(id),
-                    raw_metadata JSONB,
-                    review_note TEXT,
-                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                    credited_at TIMESTAMP
-                );
-            """)
-            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_sender ON nft_deposits (sender_user_id, id DESC);")
-            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_review ON nft_deposits (id) WHERE status = 'review';")
 
             # Инвентарь подарков из бесплатного кейса: owned -> requested -> delivered | sold
             cursor.execute("""
@@ -268,6 +246,28 @@ def init_db():
             cursor.execute("ALTER TABLE user_gifts ADD COLUMN IF NOT EXISTS stock_key TEXT;")
             cursor.execute("CREATE INDEX IF NOT EXISTS user_gifts_stock_id ON user_gifts (stock_id) WHERE stock_id IS NOT NULL;")
             cursor.execute("CREATE INDEX IF NOT EXISTS user_gifts_pending_stock ON user_gifts (stock_key, id) WHERE stock_key IS NOT NULL AND stock_id IS NULL AND status IN ('owned', 'requested');")
+            # Входящие NFT от игроков: asset_ref уникален, чтобы один Telegram-подарок нельзя было зачислить дважды.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS nft_deposits (
+                    id BIGSERIAL PRIMARY KEY,
+                    asset_ref TEXT NOT NULL UNIQUE,
+                    sender_user_id BIGINT REFERENCES users(user_id),
+                    sender_username TEXT,
+                    stock_key TEXT,
+                    gift_name TEXT NOT NULL,
+                    icon TEXT NOT NULL DEFAULT '💠',
+                    value_rub NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'review'
+                        CHECK (status IN ('review', 'credited', 'rejected')),
+                    user_gift_id BIGINT REFERENCES user_gifts(id),
+                    raw_metadata JSONB,
+                    review_note TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    credited_at TIMESTAMP
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_sender ON nft_deposits (sender_user_id, id DESC);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS nft_deposits_review ON nft_deposits (id) WHERE status = 'review';")
             # Квалификация друга для вывода NFT: Telegram Premium + рейтинг (уровень) не ниже порога
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_premium BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tg_level INTEGER;")
