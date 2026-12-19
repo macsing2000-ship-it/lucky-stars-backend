@@ -3,6 +3,7 @@
 Configure TG_API_ID, TG_API_HASH and TG_SESSION as protected environment variables.
 The listener is intentionally disabled unless all three are present and authorized.
 """
+import asyncio
 import logging
 import os
 
@@ -27,13 +28,17 @@ async def start_nft_mtproto_listener():
         await client.disconnect()
         raise RuntimeError("TG_SESSION is not authorized; re-create the protected MTProto session")
 
-    @client.on(events.NewMessage(incoming=True))
-    async def on_incoming_message(event):
-        message = event.message
+    @client.on(events.Raw)
+    async def on_raw_update(update):
+        # Telegram delivers gifts as messageService, not an ordinary text message.
+        message = getattr(update, "message", None)
+        if not isinstance(message, types.MessageService):
+            return
+        peer = getattr(message, "peer_id", None)
+        if not isinstance(peer, types.PeerUser):
+            return
         action = getattr(message, "action", None)
         if not isinstance(action, (types.MessageActionStarGift, types.MessageActionStarGiftUnique)):
-            return
-        if not event.is_private:
             return
 
         gift = getattr(action, "gift", None)
@@ -47,18 +52,19 @@ async def start_nft_mtproto_listener():
         sender_peer = getattr(action, "from_id", None)
         sender_id = utils.get_peer_id(sender_peer) if sender_peer is not None else None
         sender_username = None
-        if sender_id is not None:
+        if sender_peer is not None:
             try:
-                sender = await event.get_sender()
+                sender = await client.get_entity(sender_peer)
                 sender_username = getattr(sender, "username", None)
             except Exception:
                 pass
 
-        # A service-message ID is unique inside this receiving account's private dialog.
-        asset_ref = f"mtproto:{event.chat_id}:{message.id}"
+        peer_id = utils.get_peer_id(peer)
+        # Message IDs are unique inside the sender/receiver private dialog.
+        asset_ref = f"mtproto:{peer_id}:{message.id}"
         metadata = {
             "message_id": message.id,
-            "peer_id": event.chat_id,
+            "peer_id": peer_id,
             "sender_user_id": sender_id,
             "gift_action": type(action).__name__,
             "gift_id": gift_id,
@@ -67,7 +73,7 @@ async def start_nft_mtproto_listener():
             "anonymous": sender_id is None,
         }
         try:
-            result = await __import__("asyncio").to_thread(
+            result = await asyncio.to_thread(
                 database.register_nft_deposit,
                 asset_ref,
                 sender_user_id=sender_id,
