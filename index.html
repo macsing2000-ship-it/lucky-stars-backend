@@ -1544,6 +1544,7 @@
       <div class="dep-tabs">
         <button class="dep-tab active" id="dep-tab-stars" onclick="switchDepTab('stars')">⭐ Stars</button>
         <button class="dep-tab" id="dep-tab-gram" onclick="switchDepTab('gram')">💎 Gram</button>
+        <button class="dep-tab" id="dep-tab-nft" onclick="switchDepTab('nft')">💠 NFT</button>
       </div>
 
       <!-- Пополнение через Telegram Stars -->
@@ -1582,6 +1583,18 @@
         </div>
         <div id="gram-preview" style="font-size:12px; color:var(--accent-yellow); margin-top:8px; min-height:16px;"></div>
         <div id="gram-status" style="font-size:12px; color:var(--text-muted); margin-top:4px; min-height:16px;"></div>
+      </div>
+
+      <!-- Пополнение NFT-подарком от пользователя: включается после подключения MTProto аккаунта-получателя -->
+      <div class="dep-tab-panel" id="dep-panel-nft">
+        <div style="font-size:14px;font-weight:800;color:#fff;margin-bottom:8px;">💠 Пополнение Telegram NFT</div>
+        <div style="font-size:12px;line-height:1.55;color:var(--text-muted);">
+          Передайте поддерживаемый NFT-подарок на аккаунт <b style="color:#fff;">@relayerluckystars</b>.
+          После подключения автоматического приёма подарок будет определён по уникальному ID и зачислен в инвентарь отправителя.
+        </div>
+        <div style="margin-top:12px;padding:10px 12px;border-radius:12px;background:rgba(243,179,61,0.10);border:1px solid rgba(243,179,61,0.28);font-size:12px;color:var(--accent-yellow);">
+          Автоматический приём пока настраивается. Не отправляйте NFT до появления подтверждения о запуске этой функции.
+        </div>
       </div>
 
       <div class="legal-disclaimer">
@@ -2951,7 +2964,7 @@
     }
     function setGramStatus(t) { document.getElementById('gram-status').innerText = t || ''; }
     function switchDepTab(tab) {
-      ['stars', 'gram'].forEach(t => {
+      ['stars', 'gram', 'nft'].forEach(t => {
         document.getElementById('dep-panel-' + t).classList.toggle('active', t === tab);
         document.getElementById('dep-tab-' + t).classList.toggle('active', t === tab);
       });
