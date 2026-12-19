@@ -223,19 +223,24 @@ def test_user_nft_deposit_credits_inventory_once_and_rejects_duplicate_asset():
 
 def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
     uid = _user_id()
+    sender_uid = uid + 100000
+    wrong_uid = uid + 200000
     _create_user(uid)
+    _create_user(sender_uid)
+    _create_user(wrong_uid)
     asset = f"telegram-gift-review-{uid}"
     pending = database.register_nft_deposit(
-        asset, sender_user_id=uid + 100000, sender_username="unknown_sender",
+        asset, sender_user_id=sender_uid, sender_username="unknown_sender",
         gift_name="Telegram NFT", value_rub=100.0,
-        raw_metadata={"sender_user_id": uid + 100000},
+        raw_metadata={"sender_user_id": sender_uid},
     )
     assert pending["status"] == "review"
     assert pending["user_gift_id"] is None
-    approved = database.approve_nft_deposit(pending["id"], uid)
-    assert approved and approved["user_id"] == uid
-    assert database.approve_nft_deposit(pending["id"], uid) is None
-    gift = database.get_user_gift(approved["user_gift_id"], uid)
+    assert database.approve_nft_deposit(pending["id"], wrong_uid) is None
+    approved = database.approve_nft_deposit(pending["id"], sender_uid)
+    assert approved and approved["user_id"] == sender_uid
+    assert database.approve_nft_deposit(pending["id"], sender_uid) is None
+    gift = database.get_user_gift(approved["user_gift_id"], sender_uid)
     assert gift["source"] == "user_deposit"
 
 
