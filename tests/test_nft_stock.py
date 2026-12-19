@@ -226,7 +226,6 @@ def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
     sender_uid = uid + 100000
     wrong_uid = uid + 200000
     _create_user(uid)
-    _create_user(sender_uid)
     _create_user(wrong_uid)
     asset = f"telegram-gift-review-{uid}"
     pending = database.register_nft_deposit(
@@ -236,6 +235,8 @@ def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
     )
     assert pending["status"] == "review"
     assert pending["user_gift_id"] is None
+    # The sender creates their Lucky Stars account after sending the gift.
+    _create_user(sender_uid)
     assert database.approve_nft_deposit(pending["id"], wrong_uid) is None
     approved = database.approve_nft_deposit(pending["id"], sender_uid)
     assert approved and approved["user_id"] == sender_uid
