@@ -185,3 +185,48 @@ def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
             prize = database._pick_weighted_prize(adjusted, roll)
             seen[prize["title"]] += 1
         assert seen == {p["title"]: p["weight"] for p in adjusted}
+
+
+def test_user_nft_deposit_credits_inventory_once_and_rejects_duplicate_asset():
+    uid = _user_id()
+    _create_user(uid)
+    asset = f"telegram-gift-deposit-{uid}"
+    first = database.register_nft_deposit(
+        asset, sender_user_id=uid, sender_username=f"player{uid}",
+        stock_key="pretty_posy", gift_name="Pretty Posy", value_rub=575.0,
+        raw_metadata={"test": True},
+    )
+    second = database.register_nft_deposit(
+        asset, sender_user_id=uid, sender_username=f"player{uid}",
+        stock_key="pretty_posy", gift_name="Pretty Posy", value_rub=575.0,
+    )
+    assert first["duplicate"] is False
+    assert first["status"] == "credited"
+    assert first["user_gift_id"]
+    assert second["duplicate"] is True
+    assert second["id"] == first["id"]
+    gift = database.get_user_gift(first["user_gift_id"], uid)
+    assert gift["source"] == "user_deposit"
+    assert gift["name"] == "Pretty Posy"
+    assert gift["stock_id"] is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE user_id = %s AND source = 'user_deposit'", (uid,))
+            assert cur.fetchone()["n"] == 1
+
+
+def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
+    uid = _user_id()
+    _create_user(uid)
+    asset = f"telegram-gift-review-{uid}"
+    pending = database.register_nft_deposit(
+        asset, sender_user_id=None, sender_username="unknown_sender",
+        gift_name="Telegram NFT", value_rub=100.0,
+    )
+    assert pending["status"] == "review"
+    assert pending["user_gift_id"] is None
+    approved = database.approve_nft_deposit(pending["id"], uid)
+    assert approved and approved["user_id"] == uid
+    assert database.approve_nft_deposit(pending["id"], uid) is None
+    gift = database.get_user_gift(approved["user_gift_id"], uid)
+    assert gift["source"] == "user_deposit"
