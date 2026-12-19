@@ -82,6 +82,7 @@ except Exception as e:
 
 # Конфигурация из переменных окружения
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+NFT_MT_PROTO_ACTIVE = False
 STARSFLOW_TOKEN = os.getenv("STARSFLOW_TOKEN", "").strip()
 
 # Канал для вывода выигрышей (задай в Render или оставь ID)
@@ -624,9 +625,42 @@ async def nft_stock_add_handler(message: types.Message):
     await message.answer(
         f"✅ NFT добавлен на склад\nID: <code>{stock_id}</code>\n"
         f"Тип: <b>{h(NFT_COLLECTION[key][0])}</b> (<code>{key}</code>)\n"
-        f"Asset: <code>{h(asset_ref)}</code>\nЗакупка: <b>{cost:.2f} ₽</b>",
+        f"Asset: <code>{h(asset_ref)}</code>\nЗакупка: <b>{cost:.2f} ₽</b>\n"
+        "Если по этому типу были ожидающие выигрыши, экземпляр автоматически закреплён за самым ранним.",
         parse_mode="HTML"
     )
+
+
+@dp.message(Command("nftdeliver"))
+async def nft_deliver_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: <code>/nftdeliver ID_ПОДАРКА</code>", parse_mode="HTML")
+        return
+    gift_id = int(parts[1])
+    gift_info = database.get_gift_admin(gift_id)
+    if not gift_info or gift_info["status"] != "requested":
+        await message.answer("Заявка не найдена или уже обработана.")
+        return
+    if gift_info.get("stock_key") and not gift_info.get("stock_id"):
+        await message.answer("⏳ Для этого выигрыша ещё не приобретён NFT. Сначала добавьте его через /nftadd.")
+        return
+    gift = database.take_gift(gift_id, "requested", "delivered")
+    if not gift:
+        await message.answer("Не удалось отметить выдачу: заявка уже обработана или NFT не зарезервирован.")
+        return
+    if bot:
+        try:
+            await bot.send_message(
+                gift["user_id"],
+                f"🎉 <b>Ваш NFT отправлен!</b>\n\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+    await message.answer(f"✅ Заявка #{gift_id} отмечена как выданная.")
 
 
 # ----------------- ОБРАБОТКА ПОКУПОК ИЗ МАГАЗИНА (ПОДАРКИ) -----------------
@@ -1056,6 +1090,8 @@ def admin_panel_keyboard():
         [InlineKeyboardButton(text="🧪 Тест StarsFlow", callback_data="adm:testwin"), InlineKeyboardButton(text="↩️ Вернуть заявку", callback_data="adm:unstuck")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"), InlineKeyboardButton(text="⏰ Тест напоминания", callback_data="adm:remindtest")],
         [InlineKeyboardButton(text="🎁 Проверка подарков", callback_data="adm:gifts")],
+        [InlineKeyboardButton(text="📦 Склад NFT", callback_data="adm:nftstock"), InlineKeyboardButton(text="💠 Входящие NFT", callback_data="adm:nftdeposits")],
+        [InlineKeyboardButton(text="➕ Добавить NFT", callback_data="adm:nftadd"), InlineKeyboardButton(text="⏳ Ожидают закупки", callback_data="adm:nftpending")],
         [InlineKeyboardButton(text="🛠 Включить / выключить техперерыв", callback_data="adm:maintenance")],
         [InlineKeyboardButton(text="🔄 Обновить панель", callback_data="adm:home")],
     ])
@@ -1075,6 +1111,28 @@ async def admin_panel(message: types.Message):
     )
 
 
+@dp.callback_query(F.data.startswith("admdep:"))
+async def admin_nft_deposit_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer("Некорректная заявка", show_alert=True)
+        return
+    action, deposit_id = parts[1], int(parts[2])
+    if action == "resolve":
+        ADMIN_PENDING_ACTION[callback.from_user.id] = f"nftdeposit:{deposit_id}"
+        await callback.answer()
+        await callback.message.answer(f"Отправь числовой Telegram ID получателя для NFT-заявки #{deposit_id}.")
+        return
+    if action == "reject":
+        changed = await asyncio.to_thread(database.reject_nft_deposit, deposit_id, "Отклонено администратором")
+        await callback.answer("Отклонено" if changed else "Уже обработано", show_alert=True)
+        return
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_panel_callback(callback: CallbackQuery):
     admin_id = callback.from_user.id
@@ -1083,6 +1141,51 @@ async def admin_panel_callback(callback: CallbackQuery):
         return
     action = callback.data.split(":", 1)[1]
     await callback.answer()
+    if action == "nftstock":
+        rows = await asyncio.to_thread(database.nft_stock_summary)
+        totals = {"available": 0, "reserved": 0, "delivered": 0}
+        lines = ["📦 <b>Склад NFT</b>"]
+        for row in rows:
+            key = row["stock_key"]
+            name = NFT_COLLECTION.get(key, (key, 0))[0]
+            count = int(row["n"])
+            totals[row["status"]] = totals.get(row["status"], 0) + count
+            lines.append(f"{h(name)} · {row['status']}: <b>{count}</b>")
+        lines.append(f"\nДоступно: {totals['available']} · Зарезервировано: {totals['reserved']} · Выдано: {totals['delivered']}")
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+        return
+    if action == "nftpending":
+        rows = await asyncio.to_thread(database.list_pending_nft_gifts, 50)
+        if not rows:
+            await callback.message.answer("⏳ Нет выигрышей, ожидающих закупки NFT.")
+            return
+        lines = ["⏳ <b>Ожидают закупки</b>"]
+        for row in rows:
+            lines.append(f"\nЗаявка #{row['id']} · {h(row['gift_name'])}\nТип: <code>{h(row['stock_key'])}</code> · user_id: <code>{row['user_id']}</code> · {row['status']}")
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+        return
+    if action == "nftadd":
+        ADMIN_PENDING_ACTION[admin_id] = "nftadd"
+        await callback.message.answer("Отправь: <code>stock_key asset_ref стоимость_₽</code>\nПример: <code>pretty_posy gift-unique-slug 575</code>", parse_mode="HTML")
+        return
+    if action == "nftdeposits":
+        rows = await asyncio.to_thread(database.list_nft_deposits, "review", 30)
+        if not rows:
+            await callback.message.answer("💠 <b>Входящие NFT</b>\nНет подарков, ожидающих проверки.", parse_mode="HTML")
+            return
+        lines = ["💠 <b>Входящие NFT на проверке</b>"]
+        buttons = []
+        for row in rows:
+            sender = "@" + h(row.get("sender_username") or "неизвестен")
+            metadata = row.get("raw_metadata") or {}
+            sender_id = metadata.get("sender_user_id") if isinstance(metadata, dict) else None
+            sender_line = f"\nTelegram ID: <code>{sender_id}</code>" if sender_id else ""
+            lines.append(f"\n<b>#{row['id']}</b> · {h(row['gift_name'])}\nОтправитель: {sender}{sender_line}\nAsset: <code>{h(row['asset_ref'])}</code>")
+            buttons.append([InlineKeyboardButton(text=f"Зачислить #{row['id']}", callback_data=f"admdep:resolve:{row['id']}"),
+                            InlineKeyboardButton(text=f"Отклонить #{row['id']}", callback_data=f"admdep:reject:{row['id']}")])
+        await callback.message.answer("\n".join(lines), parse_mode="HTML",
+                                      reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return
     if action in {"home"}:
         state = await asyncio.to_thread(database.get_maintenance_state)
         status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
@@ -1198,6 +1301,26 @@ async def admin_pending_input(message: types.Message):
             if not parts or not parts[0].isdigit(): raise ValueError("Нужен числовой номер заявки")
             database.release_request("payout_requests", int(parts[0]))
             await message.answer(f"↩️ Заявка #{parts[0]} возвращена в очередь.")
+        elif action == "nftadd":
+            if len(parts) < 3:
+                raise ValueError("Формат: stock_key asset_ref стоимость_₽")
+            stock_key, asset_ref = parts[0], parts[1]
+            cost = float(parts[2].replace(",", "."))
+            stock_id = await asyncio.to_thread(database.nft_stock_add, stock_key, asset_ref, cost)
+            await message.answer(f"✅ NFT добавлен на склад. ID: <code>{stock_id}</code>", parse_mode="HTML")
+        elif action.startswith("nftdeposit:"):
+            if not parts or not parts[0].isdigit():
+                raise ValueError("Отправь числовой Telegram ID пользователя.")
+            deposit_id = int(action.split(":", 1)[1])
+            approved = await asyncio.to_thread(database.approve_nft_deposit, deposit_id, int(parts[0]))
+            if not approved:
+                raise ValueError("Заявка уже обработана или пользователь не найден.")
+            await message.answer(f"✅ NFT-заявка #{deposit_id} зачислена в инвентарь пользователя ID {parts[0]}.")
+            if bot:
+                try:
+                    await bot.send_message(int(parts[0]), "💠 Ваш Telegram NFT-подарок проверен и добавлен в инвентарь Lucky Stars.")
+                except Exception:
+                    pass
     except Exception as e:
         await message.answer(f"❌ {h(str(e))}", parse_mode="HTML")
     await message.answer("👑 Панель администратора", reply_markup=admin_panel_keyboard())
@@ -1786,6 +1909,7 @@ async def on_my_chat_member(event: ChatMemberUpdated):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global NFT_MT_PROTO_ACTIVE
     if bot:
         try:
             await bot.set_webhook(
@@ -1804,6 +1928,14 @@ async def lifespan(app: FastAPI):
             logger.info("Telegram Webhook активен!")
         except Exception as e:
             logger.error(f"Ошибка вебхука: {e}")
+    mtproto_client = None
+    try:
+        from nft_mtproto import start_nft_mtproto_listener
+        mtproto_client = await start_nft_mtproto_listener(bot=bot)
+        NFT_MT_PROTO_ACTIVE = mtproto_client is not None
+    except Exception as e:
+        NFT_MT_PROTO_ACTIVE = False
+        logger.error(f"NFT MTProto listener не запущен: {e}")
     reminder_task = asyncio.create_task(reminder_loop()) if bot else None
     nft_task = asyncio.create_task(nft_expiry_loop())
     gram_task = asyncio.create_task(gram_poll_loop())
@@ -1819,6 +1951,9 @@ async def lifespan(app: FastAPI):
     if reminder_task:
         reminder_task.cancel()
     nft_task.cancel()
+    if mtproto_client:
+        await mtproto_client.disconnect()
+    NFT_MT_PROTO_ACTIVE = False
     if bot:
         await bot.session.close()
 
@@ -1866,6 +2001,14 @@ def serve_bg():
     if os.path.exists("bg.jpg"):
         return FileResponse("bg.jpg")
     raise HTTPException(status_code=404, detail="bg.jpg не найден")
+
+@app.get("/api/nft-deposit/status")
+def nft_deposit_status():
+    return JSONResponse(
+        {"enabled": bool(NFT_MT_PROTO_ACTIVE), "recipient": "@relayerluckystars"},
+        headers={"Cache-Control": "no-store"},
+    )
+
 
 @app.get("/webhook")
 def webhook_check():
@@ -3173,11 +3316,10 @@ PUBLIC_PRIZE_KEYS = ("type", "amount", "title", "icon", "chance", "rarity", "val
 
 @app.get("/api/cases")
 def list_cases():
-    """Витрина кейсов с актуальными шансами с учётом физического остатка NFT."""
-    counts = database.nft_stock_counts()
+    """Витрина сохраняет NFT и исходные шансы; отсутствие остатка создаёт обязательство закупки."""
     out = []
     for c in ACTIVE_CASES.values():
-        prizes = database.stock_adjusted_prizes(c["prizes"], counts)
+        prizes = database.stock_adjusted_prizes(c["prizes"], {})
         out.append({
             "id": c["id"], "title": c["title"], "icon": c["icon"], "price": c["price"],
             "badge": c["badge"], "theme": c["theme"],
@@ -3527,6 +3669,8 @@ async def my_gift_conditions(user_id: int, gift_id: int = 0, x_telegram_init_dat
     require_auth(user_id, x_telegram_init_data)
     if gift_id:
         info = database.get_user_gift(gift_id, user_id)
+        if info and info["source"] == "user_deposit":
+            return {"kind": "nft_deposit", "can_withdraw": True, "conditions_required": False}
         if info and info["source"] != "paid" and not is_regular_gift(info["name"]):
             return await nft_conditions(user_id)
     return await gift_conditions(user_id)
@@ -3566,7 +3710,7 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
     if info.get("seconds_left") is not None and info["seconds_left"] <= 0:
         database.expire_overdue_gifts(req.user_id)
         raise HTTPException(status_code=400, detail="Время на вывод вышло, приз сгорел 🔥")
-    if info["source"] != "paid":   # условия касаются только бесплатных подарков
+    if info["source"] not in ("paid", "user_deposit"):   # условия касаются только бесплатных призов; свой NFT-депозит выводится без них
         cond = await (gift_conditions(req.user_id) if is_regular_gift(info["name"]) else nft_conditions(req.user_id))
         if not cond["can_withdraw"]:
             raise HTTPException(status_code=403, detail="Сначала выполните условия")
@@ -3591,10 +3735,16 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
         return {"success": True, "auto": True}
 
     if bot:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Выдано вручную", callback_data=f"ugift_done:{gift['id']}")],
-            [InlineKeyboardButton(text="❌ Отклонить (вернуть в инвентарь)", callback_data=f"ugift_cancel:{gift['id']}")]
-        ])
+        keyboard_rows = []
+        if not info.get("awaiting_stock"):
+            keyboard_rows.append([InlineKeyboardButton(text="✅ Выдано вручную", callback_data=f"ugift_done:{gift['id']}")])
+        keyboard_rows.append([InlineKeyboardButton(text="❌ Отклонить (вернуть в инвентарь)", callback_data=f"ugift_cancel:{gift['id']}")])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+        procurement_note = (
+            "\n⏳ <b>НУЖНА ЗАКУПКА:</b> NFT отсутствует на складе. После покупки добавьте его через /nftadd; "
+            f"затем подтвердите выдачу командой <code>/nftdeliver {gift['id']}</code>."
+            if info.get("awaiting_stock") else ""
+        )
         for admin_id in ADMIN_IDS:
             try:
                 await bot.send_message(
@@ -3604,7 +3754,7 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
                     f"👤 Игрок: <b>@{h(clean_user)}</b> (ID: <code>{req.user_id}</code>)\n"
                     f"🎁 Подарок: <b>{h(gift['gift_name'])}</b> {gift['icon']} (≈{float(gift['value_rub']):.0f} ₽)\n"
                     f"💳 Источник: {'платный кейс' if info['source'] == 'paid' else 'бесплатный кейс'}\n"
-                    f"🤖 Автоотправка: {h(reason)}\n\n"
+                    f"🤖 Автоотправка: {h(reason)}{procurement_note}\n\n"
                     f"👉 <a href='{player_link(clean_user, req.user_id)}'>Диалог с игроком</a>",
                     parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True
                 )

@@ -58,33 +58,25 @@ def _stock_status(stock_id):
             return cur.fetchone()
 
 
-def test_stock_weights_redistribute_to_exact_10000():
+def test_nft_prizes_remain_visible_with_original_odds_when_stock_is_empty():
     prizes = [
         {"type": "rub", "amount": 1, "title": "cash", "weight": 9000, "value": 1},
         _prize("a", 500),
         _prize("b", 500),
     ]
     adjusted = database.stock_adjusted_prizes(prizes, {"a": 0, "b": 1})
-    assert all(p.get("stock_key") != "a" for p in adjusted)
-    assert any(p.get("stock_key") == "b" for p in adjusted)
+    assert [p["title"] for p in adjusted] == ["cash", "NFT a", "NFT b"]
+    assert [p["weight"] for p in adjusted] == [9000, 500, 500]
     assert sum(p["weight"] for p in adjusted) == 10000
-    assert all(p["weight"] > 0 for p in adjusted)
-
-
-def test_stock_zero_excludes_nft_and_keeps_other_prizes():
-    prizes = [{"type": "rub", "amount": 1, "title": "cash", "weight": 9999, "value": 1}, _prize("a", 1)]
-    adjusted = database.stock_adjusted_prizes(prizes, {})
-    assert len(adjusted) == 1
-    assert adjusted[0]["title"] == "cash"
-    assert adjusted[0]["weight"] == 10000
 
 
 def test_concurrent_openings_cannot_reserve_one_instance_twice():
     uid1, uid2 = _user_id(), _user_id() + 1
     _create_user(uid1)
     _create_user(uid2)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-{uid1}", 12.34)
-    prizes = [_prize("test_key")]
+    key = f"test_key_{uid1}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-{uid1}", 12.34)
+    prizes = [_prize(key)]
 
     def open_for(uid):
         try:
@@ -99,34 +91,30 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
         results = list(pool.map(open_for, [uid1, uid2]))
 
     successes = [r for r in results if isinstance(r, dict)]
-    failures = [r for r in results if isinstance(r, database.CaseOpenError)]
-    assert len(successes) == 1
-    assert len(failures) == 1
-    assert isinstance(failures[0], database.NoEligibleCasePrizes)
+    assert len(successes) == 2
     assert _stock_status(stock_id)["status"] == "reserved"
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_id = %s", (stock_id,))
             assert cur.fetchone()["n"] == 1
+            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_key = %s AND stock_id IS NULL", (key,))
+            assert cur.fetchone()["n"] == 1
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid1,))
             b1 = float(cur.fetchone()["balance"])
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid2,))
             b2 = float(cur.fetchone()["balance"])
-    assert sorted([b1, b2]) == [90.0, 100.0]
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
-            assert cur.fetchone()["n"] == 1
-            cur.execute("SELECT result FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
-            assert cur.fetchone()["result"]["prize"] == "NFT test_key"
+            assert cur.fetchone()["n"] == 2
+    assert sorted([b1, b2]) == [90.0, 90.0]
 
 
 def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivered():
     uid = _user_id()
     _create_user(uid)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-{uid}", 15)
-    opened = database.open_case_atomic(uid, f"player{uid}", "test", 10, [_prize("test_key")], 0)
+    key = f"test_key_delivery_{uid}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-{uid}", 15)
+    opened = database.open_case_atomic(uid, f"player{uid}", "test", 10, [_prize(key)], 0)
     gid = opened["gift_id"]
 
     assert database.take_gift(gid, "owned", "requested", uid)
@@ -141,9 +129,10 @@ def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivere
 def test_expired_daily_nft_returns_to_available_stock():
     uid = _user_id()
     _create_user(uid)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-exp-{uid}", 20)
+    key = f"test_key_exp_{uid}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-exp-{uid}", 20)
     opened = database.open_case_atomic(
-        uid, f"player{uid}", "daily", 0, [_prize("test_key", conditions=True)], 0,
+        uid, f"player{uid}", "daily", 0, [_prize(key, conditions=True)], 0,
         daily=True, ttl_hours=-1,
     )
     assert opened["gift_id"]
@@ -153,17 +142,21 @@ def test_expired_daily_nft_returns_to_available_stock():
     assert _stock_status(stock_id)["status"] == "available"
 
 
-def test_zero_stock_failure_rolls_back_balance_and_case_history():
+def test_zero_stock_nft_win_is_queued_and_auto_reserved_when_purchased():
     uid = _user_id()
     _create_user(uid)
-    with pytest.raises(database.NoEligibleCasePrizes):
-        database.open_case_atomic(uid, f"player{uid}", "empty", 10, [_prize("missing_key")], 0)
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid,))
-            assert float(cur.fetchone()["balance"]) == 100.0
-            cur.execute("SELECT COUNT(*) AS n FROM case_opens WHERE user_id = %s AND case_id = 'empty'", (uid,))
-            assert cur.fetchone()["n"] == 0
+    opened = database.open_case_atomic(uid, f"player{uid}", "empty", 10, [_prize("missing_key")], 0)
+    gift_id = opened["gift_id"]
+    gift = database.get_user_gift(gift_id, uid)
+    assert gift["awaiting_stock"] is True
+    assert gift["stock_key"] == "missing_key"
+    assert gift["stock_id"] is None
+
+    stock_id = database.nft_stock_add("missing_key", f"purchased-for-{uid}", 23.45)
+    gift = database.get_user_gift(gift_id, uid)
+    assert gift["awaiting_stock"] is False
+    assert gift["stock_id"] == stock_id
+    assert _stock_status(stock_id)["status"] == "reserved"
 
 
 def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
@@ -188,12 +181,74 @@ def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
             if is_nft:
                 counts[key] = rng.randint(0, 3)
         adjusted = database.stock_adjusted_prizes(prizes, counts)
-        if not adjusted:
-            assert all(p.get("is_nft") and counts.get(p.get("stock_key"), 0) == 0 for p in prizes)
-            continue
+        assert len(adjusted) == len(prizes)
         assert sum(p["weight"] for p in adjusted) == 10000
         seen = {p["title"]: 0 for p in adjusted}
         for roll in range(10000):
             prize = database._pick_weighted_prize(adjusted, roll)
             seen[prize["title"]] += 1
         assert seen == {p["title"]: p["weight"] for p in adjusted}
+
+
+def test_user_nft_deposit_credits_inventory_once_and_rejects_duplicate_asset():
+    uid = _user_id()
+    _create_user(uid)
+    asset = f"telegram-gift-deposit-{uid}"
+    first = database.register_nft_deposit(
+        asset, sender_user_id=uid, sender_username=f"player{uid}",
+        stock_key="pretty_posy", gift_name="Pretty Posy", value_rub=575.0,
+        raw_metadata={"test": True},
+    )
+    second = database.register_nft_deposit(
+        asset, sender_user_id=uid, sender_username=f"player{uid}",
+        stock_key="pretty_posy", gift_name="Pretty Posy", value_rub=575.0,
+    )
+    assert first["duplicate"] is False
+    assert first["status"] == "credited"
+    assert first["user_gift_id"]
+    assert second["duplicate"] is True
+    assert second["id"] == first["id"]
+    gift = database.get_user_gift(first["user_gift_id"], uid)
+    assert gift["source"] == "user_deposit"
+    assert gift["name"] == "Pretty Posy"
+    assert gift["stock_id"] is None
+    # Deposited gifts are user-owned, not project stock, and can be marked delivered without stock reservation.
+    assert database.take_gift(first["user_gift_id"], "owned", "requested", uid)
+    assert database.take_gift(first["user_gift_id"], "requested", "delivered", uid)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE user_id = %s AND source = 'user_deposit'", (uid,))
+            assert cur.fetchone()["n"] == 1
+
+
+def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
+    uid = _user_id()
+    sender_uid = uid + 100000
+    wrong_uid = uid + 200000
+    _create_user(uid)
+    _create_user(wrong_uid)
+    asset = f"telegram-gift-review-{uid}"
+    pending = database.register_nft_deposit(
+        asset, sender_user_id=sender_uid, sender_username="unknown_sender",
+        gift_name="Telegram NFT", value_rub=100.0,
+        raw_metadata={"sender_user_id": sender_uid},
+    )
+    assert pending["status"] == "review"
+    assert pending["user_gift_id"] is None
+    # The sender creates their Lucky Stars account after sending the gift.
+    _create_user(sender_uid)
+    assert database.approve_nft_deposit(pending["id"], wrong_uid) is None
+    approved = database.approve_nft_deposit(pending["id"], sender_uid)
+    assert approved and approved["user_id"] == sender_uid
+    assert database.approve_nft_deposit(pending["id"], sender_uid) is None
+    gift = database.get_user_gift(approved["user_gift_id"], sender_uid)
+    assert gift["source"] == "user_deposit"
+
+
+def test_mtproto_listener_stays_disabled_without_protected_session(monkeypatch):
+    import asyncio
+    monkeypatch.delenv("TG_API_ID", raising=False)
+    monkeypatch.delenv("TG_API_HASH", raising=False)
+    monkeypatch.delenv("TG_SESSION", raising=False)
+    from nft_mtproto import start_nft_mtproto_listener
+    assert asyncio.run(start_nft_mtproto_listener()) is None
