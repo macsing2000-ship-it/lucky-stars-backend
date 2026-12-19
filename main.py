@@ -1089,6 +1089,7 @@ def admin_panel_keyboard():
         [InlineKeyboardButton(text="🧪 Тест StarsFlow", callback_data="adm:testwin"), InlineKeyboardButton(text="↩️ Вернуть заявку", callback_data="adm:unstuck")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"), InlineKeyboardButton(text="⏰ Тест напоминания", callback_data="adm:remindtest")],
         [InlineKeyboardButton(text="🎁 Проверка подарков", callback_data="adm:gifts")],
+        [InlineKeyboardButton(text="💠 Входящие NFT", callback_data="adm:nftdeposits")],
         [InlineKeyboardButton(text="🛠 Включить / выключить техперерыв", callback_data="adm:maintenance")],
         [InlineKeyboardButton(text="🔄 Обновить панель", callback_data="adm:home")],
     ])
@@ -1108,6 +1109,28 @@ async def admin_panel(message: types.Message):
     )
 
 
+@dp.callback_query(F.data.startswith("admdep:"))
+async def admin_nft_deposit_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer("Некорректная заявка", show_alert=True)
+        return
+    action, deposit_id = parts[1], int(parts[2])
+    if action == "resolve":
+        ADMIN_PENDING_ACTION[callback.from_user.id] = f"nftdeposit:{deposit_id}"
+        await callback.answer()
+        await callback.message.answer(f"Отправь числовой Telegram ID получателя для NFT-заявки #{deposit_id}.")
+        return
+    if action == "reject":
+        changed = await asyncio.to_thread(database.reject_nft_deposit, deposit_id, "Отклонено администратором")
+        await callback.answer("Отклонено" if changed else "Уже обработано", show_alert=True)
+        return
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_panel_callback(callback: CallbackQuery):
     admin_id = callback.from_user.id
@@ -1116,6 +1139,21 @@ async def admin_panel_callback(callback: CallbackQuery):
         return
     action = callback.data.split(":", 1)[1]
     await callback.answer()
+    if action == "nftdeposits":
+        rows = await asyncio.to_thread(database.list_nft_deposits, "review", 30)
+        if not rows:
+            await callback.message.answer("💠 <b>Входящие NFT</b>\nНет подарков, ожидающих проверки.", parse_mode="HTML")
+            return
+        lines = ["💠 <b>Входящие NFT на проверке</b>"]
+        buttons = []
+        for row in rows:
+            sender = "@" + h(row.get("sender_username") or "неизвестен")
+            lines.append(f"\n<b>#{row['id']}</b> · {h(row['gift_name'])}\nОтправитель: {sender}\nAsset: <code>{h(row['asset_ref'])}</code>")
+            buttons.append([InlineKeyboardButton(text=f"Зачислить #{row['id']}", callback_data=f"admdep:resolve:{row['id']}"),
+                            InlineKeyboardButton(text=f"Отклонить #{row['id']}", callback_data=f"admdep:reject:{row['id']}")])
+        await callback.message.answer("\n".join(lines), parse_mode="HTML",
+                                      reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return
     if action in {"home"}:
         state = await asyncio.to_thread(database.get_maintenance_state)
         status = "🟠 включён" if state.get("enabled") else "🟢 выключен"
@@ -1231,6 +1269,14 @@ async def admin_pending_input(message: types.Message):
             if not parts or not parts[0].isdigit(): raise ValueError("Нужен числовой номер заявки")
             database.release_request("payout_requests", int(parts[0]))
             await message.answer(f"↩️ Заявка #{parts[0]} возвращена в очередь.")
+        elif action.startswith("nftdeposit:"):
+            if not parts or not parts[0].isdigit():
+                raise ValueError("Отправь числовой Telegram ID пользователя.")
+            deposit_id = int(action.split(":", 1)[1])
+            approved = await asyncio.to_thread(database.approve_nft_deposit, deposit_id, int(parts[0]))
+            if not approved:
+                raise ValueError("Заявка уже обработана или пользователь не найден.")
+            await message.answer(f"✅ NFT-заявка #{deposit_id} зачислена в инвентарь пользователя ID {parts[0]}.")
     except Exception as e:
         await message.answer(f"❌ {h(str(e))}", parse_mode="HTML")
     await message.answer("👑 Панель администратора", reply_markup=admin_panel_keyboard())
