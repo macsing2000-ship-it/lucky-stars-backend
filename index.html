@@ -2765,7 +2765,7 @@
     async function giftAction(id, action) {
       pendingGift = { id, action };
       const mine = myGifts.find(x => x.id === id);
-      if (mine && mine.source === 'paid') { performGift(); return; }
+      if (mine && (mine.source === 'paid' || mine.source === 'user_deposit')) { performGift(); return; }
       let c;
       try { c = await fetchGiftConditions(pendingGift ? pendingGift.id : 0); } catch (e) { alert('Ошибка сети'); return; }
       if (c.can_withdraw) { performGift(); return; }
