@@ -102,5 +102,8 @@ async def start_nft_mtproto_listener(bot=None):
             logger.exception("Could not register incoming Telegram gift (message_id=%s)", message.id)
 
     me = await client.get_me()
-    logger.info("NFT MTProto listener connected as Telegram user id=%s", me.id)
+    if (me.username or "").lower() != "relayerluckystars":
+        await client.disconnect()
+        raise RuntimeError("TG_SESSION belongs to the wrong Telegram account; expected @relayerluckystars")
+    logger.info("NFT MTProto listener connected as @relayerluckystars (user id=%s)", me.id)
     return client
