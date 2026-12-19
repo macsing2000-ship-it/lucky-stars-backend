@@ -74,8 +74,9 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
     uid1, uid2 = _user_id(), _user_id() + 1
     _create_user(uid1)
     _create_user(uid2)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-{uid1}", 12.34)
-    prizes = [_prize("test_key")]
+    key = f"test_key_{uid1}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-{uid1}", 12.34)
+    prizes = [_prize(key)]
 
     def open_for(uid):
         try:
@@ -97,7 +98,7 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_id = %s", (stock_id,))
             assert cur.fetchone()["n"] == 1
-            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_key = 'test_key' AND stock_id IS NULL")
+            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_key = %s AND stock_id IS NULL", (key,))
             assert cur.fetchone()["n"] == 1
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid1,))
             b1 = float(cur.fetchone()["balance"])
@@ -111,8 +112,9 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
 def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivered():
     uid = _user_id()
     _create_user(uid)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-{uid}", 15)
-    opened = database.open_case_atomic(uid, f"player{uid}", "test", 10, [_prize("test_key")], 0)
+    key = f"test_key_delivery_{uid}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-{uid}", 15)
+    opened = database.open_case_atomic(uid, f"player{uid}", "test", 10, [_prize(key)], 0)
     gid = opened["gift_id"]
 
     assert database.take_gift(gid, "owned", "requested", uid)
@@ -127,9 +129,10 @@ def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivere
 def test_expired_daily_nft_returns_to_available_stock():
     uid = _user_id()
     _create_user(uid)
-    stock_id = database.nft_stock_add("test_key", f"test-nft-stock-exp-{uid}", 20)
+    key = f"test_key_exp_{uid}"
+    stock_id = database.nft_stock_add(key, f"test-nft-stock-exp-{uid}", 20)
     opened = database.open_case_atomic(
-        uid, f"player{uid}", "daily", 0, [_prize("test_key", conditions=True)], 0,
+        uid, f"player{uid}", "daily", 0, [_prize(key, conditions=True)], 0,
         daily=True, ttl_hours=-1,
     )
     assert opened["gift_id"]
