@@ -3648,6 +3648,8 @@ async def my_gift_conditions(user_id: int, gift_id: int = 0, x_telegram_init_dat
     require_auth(user_id, x_telegram_init_data)
     if gift_id:
         info = database.get_user_gift(gift_id, user_id)
+        if info and info["source"] == "user_deposit":
+            return {"kind": "nft_deposit", "can_withdraw": True, "conditions_required": False}
         if info and info["source"] != "paid" and not is_regular_gift(info["name"]):
             return await nft_conditions(user_id)
     return await gift_conditions(user_id)
@@ -3687,7 +3689,7 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
     if info.get("seconds_left") is not None and info["seconds_left"] <= 0:
         database.expire_overdue_gifts(req.user_id)
         raise HTTPException(status_code=400, detail="Время на вывод вышло, приз сгорел 🔥")
-    if info["source"] != "paid":   # условия касаются только бесплатных подарков
+    if info["source"] not in ("paid", "user_deposit"):   # условия касаются только бесплатных призов; свой NFT-депозит выводится без них
         cond = await (gift_conditions(req.user_id) if is_regular_gift(info["name"]) else nft_conditions(req.user_id))
         if not cond["can_withdraw"]:
             raise HTTPException(status_code=403, detail="Сначала выполните условия")
