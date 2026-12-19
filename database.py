@@ -1093,6 +1093,15 @@ def list_nft_deposits(status: str = None, limit: int = 50) -> list:
             return [dict(row) for row in cur.fetchall()]
 
 
+def reject_nft_deposit(deposit_id: int, note: str = None) -> bool:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE nft_deposits SET status = 'rejected', review_note = %s WHERE id = %s AND status = 'review'", (note, deposit_id))
+            changed = cur.rowcount == 1
+            conn.commit()
+            return changed
+
+
 def approve_nft_deposit(deposit_id: int, user_id: int) -> dict:
     """Однократно зачисляет находящийся на проверке подарок указанному игроку."""
     with get_connection() as conn:
