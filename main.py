@@ -1089,7 +1089,8 @@ def admin_panel_keyboard():
         [InlineKeyboardButton(text="🧪 Тест StarsFlow", callback_data="adm:testwin"), InlineKeyboardButton(text="↩️ Вернуть заявку", callback_data="adm:unstuck")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"), InlineKeyboardButton(text="⏰ Тест напоминания", callback_data="adm:remindtest")],
         [InlineKeyboardButton(text="🎁 Проверка подарков", callback_data="adm:gifts")],
-        [InlineKeyboardButton(text="💠 Входящие NFT", callback_data="adm:nftdeposits")],
+        [InlineKeyboardButton(text="📦 Склад NFT", callback_data="adm:nftstock"), InlineKeyboardButton(text="💠 Входящие NFT", callback_data="adm:nftdeposits")],
+        [InlineKeyboardButton(text="➕ Добавить NFT", callback_data="adm:nftadd"), InlineKeyboardButton(text="⏳ Ожидают закупки", callback_data="adm:nftpending")],
         [InlineKeyboardButton(text="🛠 Включить / выключить техперерыв", callback_data="adm:maintenance")],
         [InlineKeyboardButton(text="🔄 Обновить панель", callback_data="adm:home")],
     ])
@@ -1139,6 +1140,33 @@ async def admin_panel_callback(callback: CallbackQuery):
         return
     action = callback.data.split(":", 1)[1]
     await callback.answer()
+    if action == "nftstock":
+        rows = await asyncio.to_thread(database.nft_stock_summary)
+        totals = {"available": 0, "reserved": 0, "delivered": 0}
+        lines = ["📦 <b>Склад NFT</b>"]
+        for row in rows:
+            key = row["stock_key"]
+            name = NFT_COLLECTION.get(key, (key, 0))[0]
+            count = int(row["n"])
+            totals[row["status"]] = totals.get(row["status"], 0) + count
+            lines.append(f"{h(name)} · {row['status']}: <b>{count}</b>")
+        lines.append(f"\nДоступно: {totals['available']} · Зарезервировано: {totals['reserved']} · Выдано: {totals['delivered']}")
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+        return
+    if action == "nftpending":
+        rows = await asyncio.to_thread(database.list_pending_nft_gifts, 50)
+        if not rows:
+            await callback.message.answer("⏳ Нет выигрышей, ожидающих закупки NFT.")
+            return
+        lines = ["⏳ <b>Ожидают закупки</b>"]
+        for row in rows:
+            lines.append(f"\nЗаявка #{row['id']} · {h(row['gift_name'])}\nТип: <code>{h(row['stock_key'])}</code> · user_id: <code>{row['user_id']}</code> · {row['status']}")
+        await callback.message.answer("\n".join(lines), parse_mode="HTML")
+        return
+    if action == "nftadd":
+        ADMIN_PENDING_ACTION[admin_id] = "nftadd"
+        await callback.message.answer("Отправь: <code>stock_key asset_ref стоимость_₽</code>\nПример: <code>pretty_posy gift-unique-slug 575</code>", parse_mode="HTML")
+        return
     if action == "nftdeposits":
         rows = await asyncio.to_thread(database.list_nft_deposits, "review", 30)
         if not rows:
@@ -1269,6 +1297,13 @@ async def admin_pending_input(message: types.Message):
             if not parts or not parts[0].isdigit(): raise ValueError("Нужен числовой номер заявки")
             database.release_request("payout_requests", int(parts[0]))
             await message.answer(f"↩️ Заявка #{parts[0]} возвращена в очередь.")
+        elif action == "nftadd":
+            if len(parts) < 3:
+                raise ValueError("Формат: stock_key asset_ref стоимость_₽")
+            stock_key, asset_ref = parts[0], parts[1]
+            cost = float(parts[2].replace(",", "."))
+            stock_id = await asyncio.to_thread(database.nft_stock_add, stock_key, asset_ref, cost)
+            await message.answer(f"✅ NFT добавлен на склад. ID: <code>{stock_id}</code>", parse_mode="HTML")
         elif action.startswith("nftdeposit:"):
             if not parts or not parts[0].isdigit():
                 raise ValueError("Отправь числовой Telegram ID пользователя.")
