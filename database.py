@@ -1128,6 +1128,11 @@ def approve_nft_deposit(deposit_id: int, user_id: int) -> dict:
             if not row or row["status"] != "review":
                 conn.rollback()
                 return None
+            metadata = row.get("raw_metadata") or {}
+            claimed_sender_id = metadata.get("sender_user_id") if isinstance(metadata, dict) else None
+            if claimed_sender_id is not None and int(claimed_sender_id) != int(user_id):
+                conn.rollback()
+                return None
             cur.execute("SELECT user_id FROM users WHERE user_id = %s", (user_id,))
             if not cur.fetchone():
                 conn.rollback()
