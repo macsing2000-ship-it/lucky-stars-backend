@@ -1057,6 +1057,8 @@ def register_nft_deposit(asset_ref: str, sender_user_id: int = None, sender_user
         raise ValueError("Стоимость NFT не может быть отрицательной")
     with get_connection() as conn:
         with conn.cursor() as cur:
+            # Сериализуем одновременные события для одного asset_ref, даже пока строки ещё нет.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (asset_ref,))
             cur.execute("SELECT id, status, user_gift_id FROM nft_deposits WHERE asset_ref = %s FOR UPDATE", (asset_ref,))
             existing = cur.fetchone()
             if existing:
