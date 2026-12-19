@@ -1315,6 +1315,11 @@ async def admin_pending_input(message: types.Message):
             if not approved:
                 raise ValueError("Заявка уже обработана или пользователь не найден.")
             await message.answer(f"✅ NFT-заявка #{deposit_id} зачислена в инвентарь пользователя ID {parts[0]}.")
+            if bot:
+                try:
+                    await bot.send_message(int(parts[0]), "💠 Ваш Telegram NFT-подарок проверен и добавлен в инвентарь Lucky Stars.")
+                except Exception:
+                    pass
     except Exception as e:
         await message.answer(f"❌ {h(str(e))}", parse_mode="HTML")
     await message.answer("👑 Панель администратора", reply_markup=admin_panel_keyboard())
