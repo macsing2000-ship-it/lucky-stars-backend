@@ -1064,6 +1064,11 @@ def register_nft_deposit(asset_ref: str, sender_user_id: int = None, sender_user
             if existing:
                 conn.commit()
                 return {"duplicate": True, "id": int(existing["id"]), "status": existing["status"], "user_gift_id": existing["user_gift_id"]}
+            if sender_user_id is not None:
+                cur.execute("SELECT user_id FROM users WHERE user_id = %s", (sender_user_id,))
+                if not cur.fetchone():
+                    # Неизвестный проекту отправитель не может быть автоматически зачислен из-за FK/защиты от чужих ID.
+                    sender_user_id = None
             status = "review" if sender_user_id is None else "credited"
             cur.execute("""
                 INSERT INTO nft_deposits
