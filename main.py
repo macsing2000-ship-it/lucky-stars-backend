@@ -1176,7 +1176,10 @@ async def admin_panel_callback(callback: CallbackQuery):
         buttons = []
         for row in rows:
             sender = "@" + h(row.get("sender_username") or "неизвестен")
-            lines.append(f"\n<b>#{row['id']}</b> · {h(row['gift_name'])}\nОтправитель: {sender}\nAsset: <code>{h(row['asset_ref'])}</code>")
+            metadata = row.get("raw_metadata") or {}
+            sender_id = metadata.get("sender_user_id") if isinstance(metadata, dict) else None
+            sender_line = f"\nTelegram ID: <code>{sender_id}</code>" if sender_id else ""
+            lines.append(f"\n<b>#{row['id']}</b> · {h(row['gift_name'])}\nОтправитель: {sender}{sender_line}\nAsset: <code>{h(row['asset_ref'])}</code>")
             buttons.append([InlineKeyboardButton(text=f"Зачислить #{row['id']}", callback_data=f"admdep:resolve:{row['id']}"),
                             InlineKeyboardButton(text=f"Отклонить #{row['id']}", callback_data=f"admdep:reject:{row['id']}")])
         await callback.message.answer("\n".join(lines), parse_mode="HTML",
