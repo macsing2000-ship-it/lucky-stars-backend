@@ -1883,6 +1883,12 @@ async def lifespan(app: FastAPI):
             logger.info("Telegram Webhook активен!")
         except Exception as e:
             logger.error(f"Ошибка вебхука: {e}")
+    mtproto_client = None
+    try:
+        from nft_mtproto import start_nft_mtproto_listener
+        mtproto_client = await start_nft_mtproto_listener()
+    except Exception as e:
+        logger.error(f"NFT MTProto listener не запущен: {e}")
     reminder_task = asyncio.create_task(reminder_loop()) if bot else None
     nft_task = asyncio.create_task(nft_expiry_loop())
     gram_task = asyncio.create_task(gram_poll_loop())
@@ -1898,6 +1904,8 @@ async def lifespan(app: FastAPI):
     if reminder_task:
         reminder_task.cancel()
     nft_task.cancel()
+    if mtproto_client:
+        await mtproto_client.disconnect()
     if bot:
         await bot.session.close()
 
