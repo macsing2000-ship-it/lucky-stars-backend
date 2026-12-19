@@ -1592,8 +1592,8 @@
           Передайте поддерживаемый NFT-подарок на аккаунт <b style="color:#fff;">@relayerluckystars</b>.
           После подключения автоматического приёма подарок будет определён по уникальному ID и зачислен в инвентарь отправителя.
         </div>
-        <div style="margin-top:12px;padding:10px 12px;border-radius:12px;background:rgba(243,179,61,0.10);border:1px solid rgba(243,179,61,0.28);font-size:12px;color:var(--accent-yellow);">
-          Автоматический приём пока настраивается. Не отправляйте NFT до появления подтверждения о запуске этой функции.
+        <div id="nft-deposit-status" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:rgba(243,179,61,0.10);border:1px solid rgba(243,179,61,0.28);font-size:12px;color:var(--accent-yellow);">
+          Проверяем доступность приёма… Не отправляйте NFT до подтверждения.
         </div>
       </div>
 
@@ -2954,6 +2954,26 @@
     }
     function closeDepositModal() { document.getElementById('deposit-modal').style.display = 'none'; }
 
+    async function loadNftDepositStatus() {
+      const el = document.getElementById('nft-deposit-status');
+      try {
+        const r = await fetch(API_URL + '/api/nft-deposit/status');
+        const d = await r.json();
+        if (!r.ok) throw new Error('status unavailable');
+        if (d.enabled) {
+          el.innerText = '🟢 Приём активен. Отправляйте только коллекционный NFT-подарок на @relayerluckystars. После подтверждения он появится в вашем инвентаре.';
+          el.style.color = '#22c55e';
+          el.style.background = 'rgba(34,197,94,0.10)';
+          el.style.borderColor = 'rgba(34,197,94,0.28)';
+        } else {
+          el.innerText = '⏳ Автоматический приём пока не включён. Не отправляйте NFT до появления зелёного статуса.';
+          el.style.color = 'var(--accent-yellow)';
+        }
+      } catch (e) {
+        el.innerText = 'Не удалось проверить статус приёма. Пока не отправляйте NFT.';
+      }
+    }
+
     // ---------- Пополнение Gram через TON Connect ----------
     let tonUI = null, gramRate = 0, gramMin = 0.5, gramPoll = null, depBonusPct = 0;
     function getTonUI() {
@@ -2969,6 +2989,7 @@
         document.getElementById('dep-tab-' + t).classList.toggle('active', t === tab);
       });
       if (tab === 'gram') loadGramRate();
+      if (tab === 'nft') loadNftDepositStatus();
     }
     async function loadGramRate() {
       const line = document.getElementById('gram-rate-line');
