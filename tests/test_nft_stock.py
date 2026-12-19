@@ -212,6 +212,9 @@ def test_user_nft_deposit_credits_inventory_once_and_rejects_duplicate_asset():
     assert gift["source"] == "user_deposit"
     assert gift["name"] == "Pretty Posy"
     assert gift["stock_id"] is None
+    # Deposited gifts are user-owned, not project stock, and can be marked delivered without stock reservation.
+    assert database.take_gift(first["user_gift_id"], "owned", "requested", uid)
+    assert database.take_gift(first["user_gift_id"], "requested", "delivered", uid)
     with database.get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE user_id = %s AND source = 'user_deposit'", (uid,))
