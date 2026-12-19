@@ -1921,7 +1921,7 @@ async def lifespan(app: FastAPI):
     mtproto_client = None
     try:
         from nft_mtproto import start_nft_mtproto_listener
-        mtproto_client = await start_nft_mtproto_listener()
+        mtproto_client = await start_nft_mtproto_listener(bot=bot)
     except Exception as e:
         logger.error(f"NFT MTProto listener не запущен: {e}")
     reminder_task = asyncio.create_task(reminder_loop()) if bot else None
