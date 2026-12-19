@@ -1182,24 +1182,34 @@ def get_user_gift(gift_id: int, user_id: int):
             return _gift_row(r) if r else None
 
 
+def get_gift_admin(gift_id: int):
+    """Административная проверка заявки, включая готовность NFT к выдаче."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {_GIFT_COLS} FROM user_gifts WHERE id = %s", (gift_id,))
+            row = cur.fetchone()
+            return _gift_row(row) if row else None
+
+
 def take_gift(gift_id: int, from_status: str, to_status: str, user_id: int = None):
     """Атомарно переводит подарок из одного статуса в другой. Возвращает строку подарка или None
     (защита от двойной продажи/вывода и от чужих подарков, если задан user_id).
     Просроченный подарок (сгорающий NFT) из 'owned' уже не забрать."""
     alive = " AND (expires_at IS NULL OR expires_at > NOW())" if from_status == "owned" else ""
+    delivery_ready = " AND (%s <> 'delivered' OR stock_key IS NULL OR stock_id IS NOT NULL)"
     with get_connection() as conn:
         with conn.cursor() as cursor:
             if user_id is None:
                 cursor.execute(
-                    "UPDATE user_gifts SET status = %s WHERE id = %s AND status = %s" + alive +
-                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id",
-                    (to_status, gift_id, from_status)
+                    "UPDATE user_gifts SET status = %s WHERE id = %s AND status = %s" + alive + delivery_ready +
+                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id, stock_key",
+                    (to_status, gift_id, from_status, to_status)
                 )
             else:
                 cursor.execute(
-                    "UPDATE user_gifts SET status = %s WHERE id = %s AND user_id = %s AND status = %s" + alive +
-                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id",
-                    (to_status, gift_id, user_id, from_status)
+                    "UPDATE user_gifts SET status = %s WHERE id = %s AND user_id = %s AND status = %s" + alive + delivery_ready +
+                    " RETURNING id, user_id, gift_name, icon, value_rub, stock_id, stock_key",
+                    (to_status, gift_id, user_id, from_status, to_status)
                 )
             row = cursor.fetchone()
             if row and to_status == "delivered" and row.get("stock_id") is not None:
