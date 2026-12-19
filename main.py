@@ -2004,7 +2004,10 @@ def serve_bg():
 
 @app.get("/api/nft-deposit/status")
 def nft_deposit_status():
-    return {"enabled": bool(NFT_MT_PROTO_ACTIVE), "recipient": "@relayerluckystars"}
+    return JSONResponse(
+        {"enabled": bool(NFT_MT_PROTO_ACTIVE), "recipient": "@relayerluckystars"},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/webhook")
