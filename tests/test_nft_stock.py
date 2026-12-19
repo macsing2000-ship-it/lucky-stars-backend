@@ -234,3 +234,12 @@ def test_unmatched_nft_deposit_requires_admin_review_then_credits_once():
     assert database.approve_nft_deposit(pending["id"], uid) is None
     gift = database.get_user_gift(approved["user_gift_id"], uid)
     assert gift["source"] == "user_deposit"
+
+
+@pytest.mark.asyncio
+async def test_mtproto_listener_stays_disabled_without_protected_session(monkeypatch):
+    monkeypatch.delenv("TG_API_ID", raising=False)
+    monkeypatch.delenv("TG_API_HASH", raising=False)
+    monkeypatch.delenv("TG_SESSION", raising=False)
+    from nft_mtproto import start_nft_mtproto_listener
+    assert await start_nft_mtproto_listener() is None
