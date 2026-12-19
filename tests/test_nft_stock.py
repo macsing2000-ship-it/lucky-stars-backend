@@ -58,25 +58,16 @@ def _stock_status(stock_id):
             return cur.fetchone()
 
 
-def test_stock_weights_redistribute_to_exact_10000():
+def test_nft_prizes_remain_visible_with_original_odds_when_stock_is_empty():
     prizes = [
         {"type": "rub", "amount": 1, "title": "cash", "weight": 9000, "value": 1},
         _prize("a", 500),
         _prize("b", 500),
     ]
     adjusted = database.stock_adjusted_prizes(prizes, {"a": 0, "b": 1})
-    assert all(p.get("stock_key") != "a" for p in adjusted)
-    assert any(p.get("stock_key") == "b" for p in adjusted)
+    assert [p["title"] for p in adjusted] == ["cash", "NFT a", "NFT b"]
+    assert [p["weight"] for p in adjusted] == [9000, 500, 500]
     assert sum(p["weight"] for p in adjusted) == 10000
-    assert all(p["weight"] > 0 for p in adjusted)
-
-
-def test_stock_zero_excludes_nft_and_keeps_other_prizes():
-    prizes = [{"type": "rub", "amount": 1, "title": "cash", "weight": 9999, "value": 1}, _prize("a", 1)]
-    adjusted = database.stock_adjusted_prizes(prizes, {})
-    assert len(adjusted) == 1
-    assert adjusted[0]["title"] == "cash"
-    assert adjusted[0]["weight"] == 10000
 
 
 def test_concurrent_openings_cannot_reserve_one_instance_twice():
@@ -99,27 +90,22 @@ def test_concurrent_openings_cannot_reserve_one_instance_twice():
         results = list(pool.map(open_for, [uid1, uid2]))
 
     successes = [r for r in results if isinstance(r, dict)]
-    failures = [r for r in results if isinstance(r, database.CaseOpenError)]
-    assert len(successes) == 1
-    assert len(failures) == 1
-    assert isinstance(failures[0], database.NoEligibleCasePrizes)
+    assert len(successes) == 2
     assert _stock_status(stock_id)["status"] == "reserved"
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_id = %s", (stock_id,))
             assert cur.fetchone()["n"] == 1
+            cur.execute("SELECT COUNT(*) AS n FROM user_gifts WHERE stock_key = 'test_key' AND stock_id IS NULL")
+            assert cur.fetchone()["n"] == 1
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid1,))
             b1 = float(cur.fetchone()["balance"])
             cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid2,))
             b2 = float(cur.fetchone()["balance"])
-    assert sorted([b1, b2]) == [90.0, 100.0]
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
-            assert cur.fetchone()["n"] == 1
-            cur.execute("SELECT result FROM fair_log WHERE user_id IN (%s, %s)", (uid1, uid2))
-            assert cur.fetchone()["result"]["prize"] == "NFT test_key"
+            assert cur.fetchone()["n"] == 2
+    assert sorted([b1, b2]) == [90.0, 90.0]
 
 
 def test_rejected_withdrawal_keeps_stock_reserved_and_delivery_marks_it_delivered():
@@ -153,17 +139,21 @@ def test_expired_daily_nft_returns_to_available_stock():
     assert _stock_status(stock_id)["status"] == "available"
 
 
-def test_zero_stock_failure_rolls_back_balance_and_case_history():
+def test_zero_stock_nft_win_is_queued_and_auto_reserved_when_purchased():
     uid = _user_id()
     _create_user(uid)
-    with pytest.raises(database.NoEligibleCasePrizes):
-        database.open_case_atomic(uid, f"player{uid}", "empty", 10, [_prize("missing_key")], 0)
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT balance FROM users WHERE user_id = %s", (uid,))
-            assert float(cur.fetchone()["balance"]) == 100.0
-            cur.execute("SELECT COUNT(*) AS n FROM case_opens WHERE user_id = %s AND case_id = 'empty'", (uid,))
-            assert cur.fetchone()["n"] == 0
+    opened = database.open_case_atomic(uid, f"player{uid}", "empty", 10, [_prize("missing_key")], 0)
+    gift_id = opened["gift_id"]
+    gift = database.get_user_gift(gift_id, uid)
+    assert gift["awaiting_stock"] is True
+    assert gift["stock_key"] == "missing_key"
+    assert gift["stock_id"] is None
+
+    stock_id = database.nft_stock_add("missing_key", f"purchased-for-{uid}", 23.45)
+    gift = database.get_user_gift(gift_id, uid)
+    assert gift["awaiting_stock"] is False
+    assert gift["stock_id"] == stock_id
+    assert _stock_status(stock_id)["status"] == "reserved"
 
 
 def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
@@ -188,9 +178,7 @@ def test_all_10000_rolls_map_to_exact_integer_weight_intervals():
             if is_nft:
                 counts[key] = rng.randint(0, 3)
         adjusted = database.stock_adjusted_prizes(prizes, counts)
-        if not adjusted:
-            assert all(p.get("is_nft") and counts.get(p.get("stock_key"), 0) == 0 for p in prizes)
-            continue
+        assert len(adjusted) == len(prizes)
         assert sum(p["weight"] for p in adjusted) == 10000
         seen = {p["title"]: 0 for p in adjusted}
         for roll in range(10000):
