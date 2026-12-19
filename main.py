@@ -624,9 +624,42 @@ async def nft_stock_add_handler(message: types.Message):
     await message.answer(
         f"✅ NFT добавлен на склад\nID: <code>{stock_id}</code>\n"
         f"Тип: <b>{h(NFT_COLLECTION[key][0])}</b> (<code>{key}</code>)\n"
-        f"Asset: <code>{h(asset_ref)}</code>\nЗакупка: <b>{cost:.2f} ₽</b>",
+        f"Asset: <code>{h(asset_ref)}</code>\nЗакупка: <b>{cost:.2f} ₽</b>\n"
+        "Если по этому типу были ожидающие выигрыши, экземпляр автоматически закреплён за самым ранним.",
         parse_mode="HTML"
     )
+
+
+@dp.message(Command("nftdeliver"))
+async def nft_deliver_handler(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: <code>/nftdeliver ID_ПОДАРКА</code>", parse_mode="HTML")
+        return
+    gift_id = int(parts[1])
+    gift_info = database.get_gift_admin(gift_id)
+    if not gift_info or gift_info["status"] != "requested":
+        await message.answer("Заявка не найдена или уже обработана.")
+        return
+    if gift_info.get("stock_key") and not gift_info.get("stock_id"):
+        await message.answer("⏳ Для этого выигрыша ещё не приобретён NFT. Сначала добавьте его через /nftadd.")
+        return
+    gift = database.take_gift(gift_id, "requested", "delivered")
+    if not gift:
+        await message.answer("Не удалось отметить выдачу: заявка уже обработана или NFT не зарезервирован.")
+        return
+    if bot:
+        try:
+            await bot.send_message(
+                gift["user_id"],
+                f"🎉 <b>Ваш NFT отправлен!</b>\n\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+    await message.answer(f"✅ Заявка #{gift_id} отмечена как выданная.")
 
 
 # ----------------- ОБРАБОТКА ПОКУПОК ИЗ МАГАЗИНА (ПОДАРКИ) -----------------
@@ -3173,11 +3206,10 @@ PUBLIC_PRIZE_KEYS = ("type", "amount", "title", "icon", "chance", "rarity", "val
 
 @app.get("/api/cases")
 def list_cases():
-    """Витрина кейсов с актуальными шансами с учётом физического остатка NFT."""
-    counts = database.nft_stock_counts()
+    """Витрина сохраняет NFT и исходные шансы; отсутствие остатка создаёт обязательство закупки."""
     out = []
     for c in ACTIVE_CASES.values():
-        prizes = database.stock_adjusted_prizes(c["prizes"], counts)
+        prizes = database.stock_adjusted_prizes(c["prizes"], {})
         out.append({
             "id": c["id"], "title": c["title"], "icon": c["icon"], "price": c["price"],
             "badge": c["badge"], "theme": c["theme"],
@@ -3591,10 +3623,16 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
         return {"success": True, "auto": True}
 
     if bot:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Выдано вручную", callback_data=f"ugift_done:{gift['id']}")],
-            [InlineKeyboardButton(text="❌ Отклонить (вернуть в инвентарь)", callback_data=f"ugift_cancel:{gift['id']}")]
-        ])
+        keyboard_rows = []
+        if not info.get("awaiting_stock"):
+            keyboard_rows.append([InlineKeyboardButton(text="✅ Выдано вручную", callback_data=f"ugift_done:{gift['id']}")])
+        keyboard_rows.append([InlineKeyboardButton(text="❌ Отклонить (вернуть в инвентарь)", callback_data=f"ugift_cancel:{gift['id']}")])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+        procurement_note = (
+            "\n⏳ <b>НУЖНА ЗАКУПКА:</b> NFT отсутствует на складе. После покупки добавьте его через /nftadd; "
+            f"затем подтвердите выдачу командой <code>/nftdeliver {gift['id']}</code>."
+            if info.get("awaiting_stock") else ""
+        )
         for admin_id in ADMIN_IDS:
             try:
                 await bot.send_message(
@@ -3604,7 +3642,7 @@ async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Head
                     f"👤 Игрок: <b>@{h(clean_user)}</b> (ID: <code>{req.user_id}</code>)\n"
                     f"🎁 Подарок: <b>{h(gift['gift_name'])}</b> {gift['icon']} (≈{float(gift['value_rub']):.0f} ₽)\n"
                     f"💳 Источник: {'платный кейс' if info['source'] == 'paid' else 'бесплатный кейс'}\n"
-                    f"🤖 Автоотправка: {h(reason)}\n\n"
+                    f"🤖 Автоотправка: {h(reason)}{procurement_note}\n\n"
                     f"👉 <a href='{player_link(clean_user, req.user_id)}'>Диалог с игроком</a>",
                     parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True
                 )
