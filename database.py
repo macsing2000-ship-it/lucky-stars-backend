@@ -183,6 +183,17 @@ def init_db():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS shop_orders (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT,
+                    username TEXT,
+                    gift_name TEXT,
+                    ticket_cost INTEGER,
+                    status TEXT DEFAULT 'pending',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
             # Честная игра: сид сервера (зафиксирован хешем до ставки), сид клиента, номер ставки
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS fair_seeds (
