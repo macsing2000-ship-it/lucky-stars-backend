@@ -511,6 +511,10 @@ def credit_stars_payment(user_id: int, charge_id: str, stars: int, rub_added: fl
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
+                "INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING",
+                (user_id,),
+            )
+            cursor.execute(
                 "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
                 "ON CONFLICT DO NOTHING RETURNING charge_id",
                 (charge_id, user_id, stars),
