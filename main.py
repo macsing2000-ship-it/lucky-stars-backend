@@ -414,7 +414,9 @@ REMINDER_HOUR_MSK = int(os.getenv("REMINDER_HOUR_MSK", "18"))
 CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 
 # Проверка подписи Telegram initData. Для локальных тестов можно временно выставить ALLOW_UNSIGNED_API=1
-ALLOW_UNSIGNED = os.getenv("ALLOW_UNSIGNED_API", "").strip() == "1"
+APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
+ALLOW_UNSIGNED = os.getenv("ALLOW_UNSIGNED_API", "").strip() == "1" and APP_ENV in ("local", "development", "test")
+INIT_DATA_MAX_AGE_SEC = max(60, min(int(os.getenv("INIT_DATA_MAX_AGE_SEC", "86400")), 172800))
 
 # Секрет вебхука: Telegram присылает его в заголовке X-Telegram-Bot-Api-Secret-Token.
 # Без него кто угодно мог слать на /webhook поддельные апдейты (фейковые оплаты, команды от имени админа).
@@ -438,23 +440,33 @@ dp = Dispatcher()
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
-def verify_init_data(init_data: str, max_age: int = 172800):
-    """Проверяет подпись Telegram WebApp initData. Возвращает dict пользователя из Telegram или None."""
+def verify_init_data(init_data: str, max_age: int = None):
+    """Проверяет подпись Telegram WebApp initData и её временную границу."""
     if not init_data or not BOT_TOKEN:
         return None
     try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        if len({key for key, _ in parsed}) != len(parsed):
+            return None
+        pairs = dict(parsed)
         received_hash = pairs.pop("hash", None)
-        if not received_hash:
+        if not received_hash or not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
             return None
         data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc, received_hash):
             return None
-        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+        auth_date_raw = pairs.get("auth_date")
+        if not auth_date_raw or not auth_date_raw.isdigit():
+            return None
+        auth_date, now = int(auth_date_raw), int(time.time())
+        age_limit = INIT_DATA_MAX_AGE_SEC if max_age is None else max_age
+        if auth_date > now + 60 or now - auth_date > age_limit:
             return None
         user = json.loads(pairs.get("user", "{}"))
+        if not isinstance(user, dict) or not user.get("id"):
+            return None
         user["id"] = int(user["id"])
         return user
     except Exception:
@@ -1572,7 +1584,14 @@ async def tickets_handler(message: types.Message):
 
 @dp.pre_checkout_query()
 async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
-    ok = pre_checkout_query.currency == "XTR" and (pre_checkout_query.invoice_payload or "").startswith("stars_")
+    payload = pre_checkout_query.invoice_payload or ""
+    match = re.fullmatch(r"stars_([1-9][0-9]{0,5})", payload)
+    ok = (
+        pre_checkout_query.currency == "XTR"
+        and match is not None
+        and int(match.group(1)) == int(pre_checkout_query.total_amount)
+        and (not STARS_INVOICE_MAX or int(match.group(1)) <= STARS_INVOICE_MAX)
+    )
     if ok:
         await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
     else:
@@ -1585,24 +1604,13 @@ async def successful_payment(message: types.Message):
 
     stars_amount = payment.total_amount  # фактически оплаченная сумма из Telegram
 
-    # Идемпотентность: один и тот же платёж не зачисляем дважды
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
-                "ON CONFLICT DO NOTHING RETURNING charge_id",
-                (payment.telegram_payment_charge_id, user_id, stars_amount)
-            )
-            is_new_payment = cur.fetchone() is not None
-            conn.commit()
-    if not is_new_payment:
+    # Платёж, баланс и бонус пополнения фиксируются одной транзакцией.
+    rub_added = stars_amount * STARS_DEPOSIT_RATE
+    credit = database.credit_stars_payment(user_id, payment.telegram_payment_charge_id, stars_amount, rub_added)
+    if not credit["credited"]:
         logger.warning(f"Повторный апдейт оплаты {payment.telegram_payment_charge_id} — пропущен")
         return
-
-    rub_added = stars_amount * STARS_DEPOSIT_RATE
-    database.update_user_balance(user_id, rub_added)
-    
-    bonus, was_first = database.process_deposit_bonus(user_id, rub_added)
+    bonus, was_first = credit["bonus"], credit["was_first"]
     bonus_msg = f"\n🎁 <b>+{bonus:.2f} ₽</b> бонуса за {'первое пополнение' if was_first else 'пополнение'}!" if bonus > 0 else ""
 
     await message.answer(
@@ -1961,10 +1969,10 @@ app = FastAPI(title="Lucky Stars API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["https://lucky-stars-backend.onrender.com"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Telegram-Init-Data"],
 )
 
 @app.middleware("http")
@@ -2025,8 +2033,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     try:
         update = types.Update.model_validate(await request.json(), context={"bot": bot})
         await dp.feed_update(bot, update)
-    except Exception as e:
-        logger.error(f"Ошибка апдейта Telegram: {e}")
+    except Exception:
+        logger.exception("Ошибка обработки обновления Telegram webhook")
+        raise HTTPException(status_code=500, detail="update processing failed")
     return {"ok": True}
 
 
@@ -2979,9 +2988,9 @@ async def process_gram_incoming():
     if not pend:
         return False
     by_comment = {p["comment"]: p for p in pend}
-    by_amount = {int(p["amount_nano"]): p for p in pend}
     for tx in reversed(await fetch_ton_incoming()):
-        p = by_comment.get(tx["comment"]) or by_amount.get(tx["value"])
+        # Сумма не является идентификатором: платёж принимается только с уникальным комментарием.
+        p = by_comment.get(tx["comment"])
         if not p:
             continue
         rate = float(p["rate_rub"])
@@ -2993,7 +3002,6 @@ async def process_gram_incoming():
         rub = round(tx["value"] / 1e9 * rate, 2)
         uid = database.gram_credit(p["id"], tx["hash"], tx["value"], rub)
         by_comment.pop(p["comment"], None)
-        by_amount.pop(int(p["amount_nano"]), None)
         if not uid:
             continue
         bonus, was_first = database.process_deposit_bonus(uid, rub)
@@ -3714,13 +3722,11 @@ async def sell_gift(req: GiftActionRequest, x_telegram_init_data: str = Header(d
         cond = await gift_conditions(req.user_id)
         if not cond["can_withdraw"]:
             raise HTTPException(status_code=403, detail="Сначала выполните условия")
-    gift = database.take_gift(req.gift_id, "owned", "sold", user_id=req.user_id)
-    if not gift:
+    rate = PAID_GIFT_SELL_RATE if info["source"] == "paid" else GIFT_SELL_RATE
+    result = database.sell_gift_atomic(req.gift_id, req.user_id, rate)
+    if not result:
         raise HTTPException(status_code=400, detail="Подарок не найден или уже обработан")
-    price = round(float(gift["value_rub"]) * (PAID_GIFT_SELL_RATE if info["source"] == "paid" else GIFT_SELL_RATE), 2)
-    database.update_user_balance(req.user_id, price)
-    u = database.get_or_create_user(req.user_id)
-    return {"success": True, "price": price, "new_balance": round(u["balance"], 2)}
+    return {"success": True, "price": result["price"], "new_balance": result["balance"]}
 
 @app.post("/api/gifts/withdraw")
 async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Header(default="")):
