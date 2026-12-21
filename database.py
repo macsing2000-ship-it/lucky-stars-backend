@@ -484,6 +484,41 @@ def update_user_balance(user_id: int, amount: float):
             cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
             conn.commit()
 
+
+def credit_stars_payment(user_id: int, charge_id: str, stars: int, rub_added: float) -> dict:
+    """Идемпотентно зачисляет Stars, сумму пополнений и бонус в одной транзакции."""
+    if not charge_id or stars <= 0 or rub_added <= 0:
+        raise ValueError("Некорректные данные платежа")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING RETURNING charge_id",
+                (charge_id, user_id, stars),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return {"credited": False, "bonus": 0.0, "was_first": False}
+            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (rub_added, user_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Пользователь для платежа не найден")
+            cursor.execute(
+                "UPDATE users SET has_deposited = TRUE WHERE user_id = %s "
+                "AND COALESCE(has_deposited, FALSE) = FALSE RETURNING user_id",
+                (user_id,),
+            )
+            was_first = cursor.fetchone() is not None
+            cursor.execute(
+                "UPDATE users SET total_deposited = COALESCE(total_deposited, 0) + %s WHERE user_id = %s",
+                (rub_added, user_id),
+            )
+            cursor.execute("INSERT INTO deposit_log (user_id, amount_rub) VALUES (%s, %s)", (user_id, rub_added))
+            bonus = deposit_bonus_amount(rub_added, was_first)
+            if bonus > 0:
+                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (bonus, user_id))
+            conn.commit()
+            return {"credited": True, "bonus": bonus, "was_first": was_first}
+
 def set_user_balance(user_id: int, exact_balance: float):
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -1316,6 +1351,31 @@ def get_gift_admin(gift_id: int):
             return _gift_row(row) if row else None
 
 
+def sell_gift_atomic(gift_id: int, user_id: int, sell_rate: float) -> dict:
+    """Атомарно переводит owned -> sold и начисляет выручку."""
+    if not (0 < float(sell_rate) <= 1):
+        raise ValueError("Некорректный коэффициент продажи")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE user_gifts SET status = 'sold' WHERE id = %s AND user_id = %s "
+                "AND status = 'owned' AND (expires_at IS NULL OR expires_at > NOW()) "
+                "RETURNING value_rub",
+                (gift_id, user_id),
+            )
+            gift = cursor.fetchone()
+            if not gift:
+                conn.rollback()
+                return None
+            price = round(float(gift["value_rub"]) * float(sell_rate), 2)
+            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (price, user_id))
+            user = cursor.fetchone()
+            if not user:
+                raise ValueError("Пользователь не найден")
+            conn.commit()
+            return {"price": price, "balance": round(float(user["balance"]), 2)}
+
+
 def take_gift(gift_id: int, from_status: str, to_status: str, user_id: int = None):
     """Атомарно переводит подарок из одного статуса в другой. Возвращает строку подарка или None
     (защита от двойной продажи/вывода и от чужих подарков, если задан user_id).
@@ -1572,8 +1632,7 @@ def get_balance(user_id: int) -> float:
             return float(row["balance"]) if row else 0.0
 
 def gram_create_intent(user_id: int, base_nano: int, rate_rub: float, ttl_min: int):
-    """Создаёт ожидаемый платёж. К сумме добавляется уникальный «хвост» из 4 знаков (до 0.00001 GRAM),
-    чтобы платёж находился и без комментария."""
+    """Создаёт ожидаемый платёж с уникальным комментарием; сумма проверяет размер платежа."""
     base_nano = (base_nano // 10000) * 10000
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -1691,6 +1750,7 @@ def game_start(user_id: int, game: str, bet: float, state: dict, demo: bool = Fa
     """Начинает игру с состоянием. Возвращает (id сессии, баланс) или ('exists', id) / ('funds', None)."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"game-session:{user_id}:{game}",))
             cursor.execute("UPDATE game_sessions SET status = 'abandoned', finished_at = NOW() WHERE user_id = %s AND game = %s AND status = 'active' AND demo", (user_id, game))
             if not demo:
                 cursor.execute("SELECT id FROM game_sessions WHERE user_id = %s AND game = %s AND status = 'active' AND NOT demo LIMIT 1", (user_id, game))
