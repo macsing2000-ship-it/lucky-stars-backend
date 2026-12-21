@@ -598,6 +598,30 @@ def try_spend_tickets(user_id: int, count: int):
             conn.commit()
             return int(row["tickets"]) if row else None
 
+
+def create_shop_order_atomic(user_id: int, username: str, gift_name: str, ticket_cost: int):
+    """Списывает билеты и создаёт заказ магазина в одной транзакции."""
+    if ticket_cost <= 0:
+        raise ValueError("Некорректная цена товара")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE users SET tickets = tickets - %s WHERE user_id = %s AND tickets >= %s RETURNING tickets",
+                (ticket_cost, user_id, ticket_cost),
+            )
+            user = cursor.fetchone()
+            if not user:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status) "
+                "VALUES (%s, %s, %s, %s, 'pending') RETURNING id",
+                (user_id, (username or "").strip().lstrip("@"), gift_name, ticket_cost),
+            )
+            order = cursor.fetchone()
+            conn.commit()
+            return {"order_id": int(order["id"]), "tickets": int(user["tickets"])}
+
 _CLAIMABLE_TABLES = ("payout_requests", "shop_orders")
 
 def claim_request(table: str, req_id: int) -> bool:
