@@ -2,7 +2,7 @@ name: NFT stock integration tests
 
 on:
   push:
-    branches: [feature/nft-stock-ledger, feature/nft-on-demand-procurement]
+    branches: [feature/nft-stock-ledger, feature/nft-on-demand-procurement, audit/security-hardening-2026-12-21]
   pull_request:
     branches: [main]
 
