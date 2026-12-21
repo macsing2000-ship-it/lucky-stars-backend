@@ -1823,7 +1823,7 @@ async def reminder_loop():
         await asyncio.sleep(600)
 
 async def nft_expiry_loop():
-    """Раз в 5 минут сжигает NFT, которые не вывели за NFT_CLAIM_HOURS, и сообщает игроку."""
+    """Раз в 5 минут проверяет просроченные NFT, сохраняя своевременное истечение."""
     while True:
         try:
             burned = await asyncio.to_thread(database.expire_overdue_gifts)
@@ -2812,6 +2812,7 @@ GRAM_INTENT_TTL_MIN = int(os.getenv("GRAM_INTENT_TTL_MIN", "30"))
 GRAM_RATE_STALE_SEC = 900                                       # старый курс (до 15 минут) допустим, если API недоступны
 _GRAM_RATE = {"v": 0.0, "t": 0.0}
 _GRAM_CHECK = {"t": 0.0}
+_GRAM_WAKE = asyncio.Event()
 
 _USD_RUB = {"v": 0.0, "t": 0.0}
 
@@ -2941,6 +2942,8 @@ async def create_gram_intent(req: GramIntentRequest, x_telegram_init_data: str =
     database.get_or_create_user(req.user_id)
     rate = await get_gram_rate() * (1 - GRAM_MARGIN)
     row = database.gram_create_intent(req.user_id, int(round(req.gram * 1e9)), rate, GRAM_INTENT_TTL_MIN)
+    # Будим фоновую проверку сразу после создания намерения платежа.
+    _GRAM_WAKE.set()
     return {
         "id": row["id"], "address": GRAM_WALLET_ADDRESS, "amount_nano": str(row["amount_nano"]),
         "payload": ton_text_comment_boc(row["comment"]), "rub": round(row["amount_nano"] / 1e9 * rate, 2),
@@ -2974,7 +2977,7 @@ async def process_gram_incoming():
     _GRAM_CHECK["t"] = time.time()
     pend = database.gram_pending()
     if not pend:
-        return
+        return False
     by_comment = {p["comment"]: p for p in pend}
     by_amount = {int(p["amount_nano"]): p for p in pend}
     for tx in reversed(await fetch_ton_incoming()):
@@ -3002,13 +3005,28 @@ async def process_gram_incoming():
             except Exception as e:
                 logger.warning(f"Не удалось уведомить {uid} о Gram-пополнении: {e}")
 
+    # Оставшиеся в локальном списке платежи требуют частой проверки; без лишнего запроса к БД.
+    return bool(by_comment)
+
 async def gram_poll_loop():
+    """Редко проверяет БД в простое; новый платёж немедленно будит проверку."""
     while True:
         try:
-            await process_gram_incoming()
+            pending = await process_gram_incoming()
         except Exception as e:
             logger.warning(f"Gram poll: {e}")
-        await asyncio.sleep(12)
+            # При ошибке не уходим в длительный idle: повторяем попытку через 30 секунд.
+            await asyncio.sleep(30)
+            continue
+        if pending:
+            await asyncio.sleep(12)
+        else:
+            # Событие от create_gram_intent прерывает ожидание сразу после нового платежа.
+            try:
+                await asyncio.wait_for(_GRAM_WAKE.wait(), timeout=360)
+            except asyncio.TimeoutError:
+                pass
+            _GRAM_WAKE.clear()
 
 @app.get("/api/gram/status/{user_id}/{intent_id}")
 async def gram_status(user_id: int, intent_id: int, x_telegram_init_data: str = Header(default="")):
@@ -3016,7 +3034,10 @@ async def gram_status(user_id: int, intent_id: int, x_telegram_init_data: str = 
     row = database.gram_get(intent_id)
     if not row or row["user_id"] != user_id:
         raise HTTPException(status_code=404, detail="Платёж не найден")
-    if row["status"] == "pending" and time.time() - _GRAM_CHECK["t"] > 4:
+    if row["status"] == "pending" and time.time() - _GRAM_CHECK["t"] > 30:
+        # Отмечаем запуск до await, чтобы параллельные запросы не запускали
+        # несколько одинаковых проверок Toncenter и Neon одновременно.
+        _GRAM_CHECK["t"] = time.time()
         try:
             await process_gram_incoming()
         except Exception as e:
