@@ -175,6 +175,14 @@ def init_db():
                 );
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS deposit_log_user ON deposit_log (user_id, created_at);")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS stars_payments_done (
+                    charge_id TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    stars INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
             # Честная игра: сид сервера (зафиксирован хешем до ставки), сид клиента, номер ставки
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS fair_seeds (
