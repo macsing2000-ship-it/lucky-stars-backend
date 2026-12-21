@@ -3156,21 +3156,11 @@ async def buy_shop_gift(req: ShopBuyRequest, x_telegram_init_data: str = Header(
         raise HTTPException(status_code=400, detail="Такого товара нет в магазине")
 
     database.get_or_create_user(req.user_id, req.username)
-    if database.try_spend_tickets(req.user_id, price) is None:
+    order = database.create_shop_order_atomic(req.user_id, req.username, req.gift_name, price)
+    if not order:
         raise HTTPException(status_code=400, detail=f"Не хватает билетов! Нужно {price} 🎟")
-    updated_user = database.get_or_create_user(req.user_id)
-
-    # Записываем заказ в таблицу shop_orders
-    order_id = None
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status)
-                VALUES (%s, %s, %s, %s, 'pending') RETURNING id;
-            """, (req.user_id, req.username, req.gift_name, price))
-            row = cur.fetchone()
-            order_id = row["id"] if isinstance(row, dict) else row[0]
-            conn.commit()
+    order_id = order["order_id"]
+    updated_user = {"tickets": order["tickets"]}
 
     gift_icon = "🎁"
     if "Сердечко" in req.gift_name: gift_icon = "💖"
