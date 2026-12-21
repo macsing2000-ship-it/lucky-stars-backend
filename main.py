@@ -2812,6 +2812,7 @@ GRAM_INTENT_TTL_MIN = int(os.getenv("GRAM_INTENT_TTL_MIN", "30"))
 GRAM_RATE_STALE_SEC = 900                                       # старый курс (до 15 минут) допустим, если API недоступны
 _GRAM_RATE = {"v": 0.0, "t": 0.0}
 _GRAM_CHECK = {"t": 0.0}
+_GRAM_WAKE = asyncio.Event()
 
 _USD_RUB = {"v": 0.0, "t": 0.0}
 
@@ -2941,6 +2942,8 @@ async def create_gram_intent(req: GramIntentRequest, x_telegram_init_data: str =
     database.get_or_create_user(req.user_id)
     rate = await get_gram_rate() * (1 - GRAM_MARGIN)
     row = database.gram_create_intent(req.user_id, int(round(req.gram * 1e9)), rate, GRAM_INTENT_TTL_MIN)
+    # Будим фоновую проверку сразу после создания намерения платежа.
+    _GRAM_WAKE.set()
     return {
         "id": row["id"], "address": GRAM_WALLET_ADDRESS, "amount_nano": str(row["amount_nano"]),
         "payload": ton_text_comment_boc(row["comment"]), "rub": round(row["amount_nano"] / 1e9 * rate, 2),
@@ -3002,19 +3005,28 @@ async def process_gram_incoming():
             except Exception as e:
                 logger.warning(f"Не удалось уведомить {uid} о Gram-пополнении: {e}")
 
-    # True означает, что платежи ещё ожидаются: продолжаем частую проверку.
-    return bool(database.gram_pending())
+    # Оставшиеся в локальном списке платежи требуют частой проверки; без лишнего запроса к БД.
+    return bool(by_comment)
 
 async def gram_poll_loop():
-    """Редко проверяет БД без ожидающих платежей и часто — пока платежи ожидаются."""
+    """Редко проверяет БД в простое; новый платёж немедленно будит проверку."""
     while True:
         try:
             pending = await process_gram_incoming()
         except Exception as e:
             logger.warning(f"Gram poll: {e}")
-            pending = False
-        # Без платежей Neon может засыпать; при активном платеже сохраняем быстрый мониторинг.
-        await asyncio.sleep(12 if pending else 360)
+            # При ошибке не уходим в длительный idle: повторяем попытку через 30 секунд.
+            await asyncio.sleep(30)
+            continue
+        if pending:
+            await asyncio.sleep(12)
+        else:
+            # Событие от create_gram_intent прерывает ожидание сразу после нового платежа.
+            try:
+                await asyncio.wait_for(_GRAM_WAKE.wait(), timeout=360)
+            except asyncio.TimeoutError:
+                pass
+            _GRAM_WAKE.clear()
 
 @app.get("/api/gram/status/{user_id}/{intent_id}")
 async def gram_status(user_id: int, intent_id: int, x_telegram_init_data: str = Header(default="")):
