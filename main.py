@@ -2904,8 +2904,11 @@ async def get_gram_rate() -> float:
     raise HTTPException(status_code=503, detail="Курс GRAM временно недоступен, попробуйте позже")
 
 @app.get("/api/gram/rate/debug")
-async def gram_rate_debug():
-    """Диагностика: какие источники курса отвечают с сервера (откройте адрес в браузере)."""
+async def gram_rate_debug(x_telegram_init_data: str = Header(default="")):
+    """Административная диагностика источников курса."""
+    tg_user = verify_init_data(x_telegram_init_data)
+    if not tg_user or not is_admin(int(tg_user.get("id", 0))):
+        raise HTTPException(status_code=403, detail="forbidden")
     diag = {}
     rate = await collect_gram_rate(diag, probe_all=True)
     return {"rate_rub": round(rate, 2), "sources": diag, "cached": round(_GRAM_RATE["v"], 2)}
