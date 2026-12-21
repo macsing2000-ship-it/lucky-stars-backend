@@ -308,3 +308,28 @@ def test_parallel_game_start_creates_only_one_paid_active_session():
     assert sum(1 for r in results if isinstance(r[0], int)) == 1
     assert sum(1 for r in results if r[0] == "exists") == 1
     assert database.get_balance(uid) == pytest.approx(90.0)
+
+
+
+def test_shop_order_creation_and_ticket_deduction_are_atomic():
+    uid = _user_id()
+    _create_user(uid)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET tickets = 100 WHERE user_id = %s", (uid,))
+        conn.commit()
+
+    def buy():
+        return database.create_shop_order_atomic(uid, f"player{uid}", "Тестовый товар", 80)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: buy(), range(2)))
+    successes = [r for r in results if r is not None]
+    assert len(successes) == 1
+    assert successes[0]["tickets"] == 20
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets FROM users WHERE user_id = %s", (uid,))
+            assert cur.fetchone()["tickets"] == 20
+            cur.execute("SELECT COUNT(*) AS n FROM shop_orders WHERE user_id = %s", (uid,))
+            assert cur.fetchone()["n"] == 1
