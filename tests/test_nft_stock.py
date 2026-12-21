@@ -252,3 +252,59 @@ def test_mtproto_listener_stays_disabled_without_protected_session(monkeypatch):
     monkeypatch.delenv("TG_SESSION", raising=False)
     from nft_mtproto import start_nft_mtproto_listener
     assert asyncio.run(start_nft_mtproto_listener()) is None
+
+
+
+def test_stars_payment_credit_is_atomic_and_idempotent():
+    uid = _user_id()
+    _create_user(uid)
+    charge = f"stars-test-{uid}"
+    first = database.credit_stars_payment(uid, charge, 20, 25.0)
+    second = database.credit_stars_payment(uid, charge, 20, 25.0)
+
+    assert first["credited"] is True
+    assert second["credited"] is False
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT balance, total_deposited, has_deposited FROM users WHERE user_id = %s", (uid,))
+            user = cur.fetchone()
+            cur.execute("SELECT COUNT(*) AS n FROM deposit_log WHERE user_id = %s", (uid,))
+            deposits = cur.fetchone()["n"]
+    assert float(user["balance"]) == pytest.approx(127.5)
+    assert float(user["total_deposited"]) == pytest.approx(25.0)
+    assert user["has_deposited"] is True
+    assert deposits == 1
+
+
+def test_gift_sale_is_atomic_and_cannot_credit_twice():
+    uid = _user_id()
+    _create_user(uid)
+    gift_id = database.create_user_gift(uid, "Тестовый подарок", "🎁", 100.0, source="paid")
+
+    def sell():
+        return database.sell_gift_atomic(gift_id, uid, 0.85)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: sell(), range(2)))
+    successes = [r for r in results if r is not None]
+    assert len(successes) == 1
+    assert successes[0]["price"] == 85.0
+    assert successes[0]["balance"] == pytest.approx(185.0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM user_gifts WHERE id = %s", (gift_id,))
+            assert cur.fetchone()["status"] == "sold"
+
+
+def test_parallel_game_start_creates_only_one_paid_active_session():
+    uid = _user_id()
+    _create_user(uid, balance=100.0)
+
+    def start():
+        return database.game_start(uid, "audit-race", 10.0, {"test": True})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: start(), range(2)))
+    assert sum(1 for r in results if isinstance(r[0], int)) == 1
+    assert sum(1 for r in results if r[0] == "exists") == 1
+    assert database.get_balance(uid) == pytest.approx(90.0)
