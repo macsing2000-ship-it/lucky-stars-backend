@@ -42,4 +42,4 @@ jobs:
       - name: Import application against CI PostgreSQL
         run: python -c "import main; print('FastAPI startup import OK')"
       - name: Run PostgreSQL stock tests
-        run: pytest -q tests/test_nft_stock.py
+        run: pytest -q tests
