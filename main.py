@@ -1823,7 +1823,7 @@ async def reminder_loop():
         await asyncio.sleep(600)
 
 async def nft_expiry_loop():
-    """Раз в 30 минут проверяет просроченные NFT; точный срок хранится в БД."""
+    """Раз в 5 минут проверяет просроченные NFT, сохраняя своевременное истечение."""
     while True:
         try:
             burned = await asyncio.to_thread(database.expire_overdue_gifts)
@@ -1841,8 +1841,7 @@ async def nft_expiry_loop():
                         pass
         except Exception as e:
             logger.error(f"Ошибка сжигания просроченных NFT: {e}")
-        # Проверка раз в 30 минут вместо каждых 5 минут: меньше пробуждений Neon.
-        await asyncio.sleep(1800)
+        await asyncio.sleep(300)
 
 @dp.message(Command("remindtest"))
 async def remind_test(message: types.Message):
@@ -2975,7 +2974,7 @@ async def process_gram_incoming():
     _GRAM_CHECK["t"] = time.time()
     pend = database.gram_pending()
     if not pend:
-        return
+        return False
     by_comment = {p["comment"]: p for p in pend}
     by_amount = {int(p["amount_nano"]): p for p in pend}
     for tx in reversed(await fetch_ton_incoming()):
@@ -3003,15 +3002,19 @@ async def process_gram_incoming():
             except Exception as e:
                 logger.warning(f"Не удалось уведомить {uid} о Gram-пополнении: {e}")
 
+    # True означает, что платежи ещё ожидаются: продолжаем частую проверку.
+    return bool(database.gram_pending())
+
 async def gram_poll_loop():
-    """Фоновая проверка Gram раз в 6 минут; во время открытого платежа проверку ускоряет status API."""
+    """Редко проверяет БД без ожидающих платежей и часто — пока платежи ожидаются."""
     while True:
         try:
-            await process_gram_incoming()
+            pending = await process_gram_incoming()
         except Exception as e:
             logger.warning(f"Gram poll: {e}")
-        # Интервал больше стандартного idle timeout Neon, чтобы база могла засыпать.
-        await asyncio.sleep(360)
+            pending = False
+        # Без платежей Neon может засыпать; при активном платеже сохраняем быстрый мониторинг.
+        await asyncio.sleep(12 if pending else 360)
 
 @app.get("/api/gram/status/{user_id}/{intent_id}")
 async def gram_status(user_id: int, intent_id: int, x_telegram_init_data: str = Header(default="")):
