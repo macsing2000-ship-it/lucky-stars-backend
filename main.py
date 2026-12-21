@@ -2993,6 +2993,9 @@ async def process_gram_incoming():
         p = by_comment.get(tx["comment"])
         if not p:
             continue
+        if int(tx["value"]) != int(p["amount_nano"]):
+            logger.warning("Gram payment amount mismatch for intent %s; transaction ignored", p["id"])
+            continue
         rate = float(p["rate_rub"])
         if p["expired"]:   # платёж пришёл после окна: берём меньший из зафиксированного и текущего курса
             try:
