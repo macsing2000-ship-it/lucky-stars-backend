@@ -2,6 +2,7 @@ import hashlib
 import secrets
 import random
 import os
+import math
 from datetime import datetime, timedelta, timezone
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -521,6 +522,8 @@ def find_user(query: str):
             return None
 
 def update_user_balance(user_id: int, amount: float):
+    if not math.isfinite(float(amount)) or amount < 0:
+        raise ValueError("Сумма начисления должна быть конечной и неотрицательной")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
@@ -566,12 +569,16 @@ def credit_stars_payment(user_id: int, charge_id: str, stars: int, rub_added: fl
             return {"credited": True, "bonus": bonus, "was_first": was_first}
 
 def set_user_balance(user_id: int, exact_balance: float):
+    if not math.isfinite(float(exact_balance)) or exact_balance < 0:
+        raise ValueError("Баланс должен быть конечным и неотрицательным")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET balance = %s WHERE user_id = %s", (exact_balance, user_id))
             conn.commit()
 
 def add_user_tickets(user_id: int, count: int = 1):
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        raise ValueError("Количество билетов должно быть положительным целым числом")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s", (count, user_id))
@@ -610,7 +617,7 @@ def get_stats():
 
 def try_spend_balance(user_id: int, amount: float):
     """Списывает amount с баланса одним запросом. Возвращает новый баланс или None, если средств не хватает."""
-    if amount <= 0:
+    if not math.isfinite(float(amount)) or amount <= 0:
         return None
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -624,7 +631,7 @@ def try_spend_balance(user_id: int, amount: float):
 
 def try_spend_tickets(user_id: int, count: int):
     """Списывает билеты одним запросом. Возвращает новый остаток или None, если билетов не хватает."""
-    if count <= 0:
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         return None
     with get_connection() as conn:
         with conn.cursor() as cursor:
