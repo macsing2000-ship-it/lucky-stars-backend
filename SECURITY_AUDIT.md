@@ -32,6 +32,11 @@ The payment charge was inserted and committed before the user balance and deposi
 
 **Remediation in branch:** one transaction now records the unique charge, credits the balance, updates deposit totals/log, and applies the bonus. Duplicate charge IDs remain idempotent. Pre-checkout also validates the XTR amount against the invoice payload.
 
+### High — GRAM payment credit and deposit bonus were separate
+A GRAM transaction was marked complete and its base RUB amount credited before the deposit totals, log, and bonus were written in a second transaction. A crash between those operations could leave the payment completed without its full deposit accounting or bonus.
+
+**Remediation in branch:** GRAM intent completion, balance credit, first-deposit flag, total deposits, deposit log, and bonus are now committed together. Duplicate transaction hashes / repeated processing do not credit twice. A regression test verifies atomicity and idempotency.
+
 ### High — Gift sale could mark a gift sold without crediting the user
 The gift status transition and balance credit used separate database transactions. A failure between them could lose the sale proceeds.
 
@@ -95,7 +100,7 @@ The users' balance, referral earnings, game costs, and promo-code RUB amounts us
 
 ## Validation status
 
-Regression tests now cover initData signature/time checks, Stars payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, and fixed-precision money columns. GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch.
+Regression tests now cover initData signature/time checks, Stars and GRAM payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, and fixed-precision money columns. GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch.
 
 The latest workflow run must finish successfully before these changes are considered validated. Static review is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
 
