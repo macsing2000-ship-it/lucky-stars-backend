@@ -402,3 +402,60 @@ def test_task_completion_rolls_back_when_user_is_missing():
                 (uid,),
             )
             assert cur.fetchone()["n"] == 0
+
+def _create_payout(uid, cost=25.50):
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO payout_requests (user_id, username, recipient, stars, cost, status, kind)
+                VALUES (%s, %s, %s, 20, %s, 'processing', 'win')
+                RETURNING id
+                """,
+                (uid, f"player{uid}", "test_recipient", cost),
+            )
+            payout_id = cur.fetchone()["id"]
+        conn.commit()
+    return payout_id
+
+
+def test_payout_cancel_refunds_atomically_and_only_once():
+    uid = _user_id()
+    _create_user(uid, balance=50.0)
+    payout_id = _create_payout(uid, 25.50)
+
+    first = database.cancel_payout_atomic(payout_id)
+    second = database.cancel_payout_atomic(payout_id)
+
+    assert first is not None
+    assert first["user_id"] == uid
+    assert float(first["cost"]) == pytest.approx(25.50)
+    assert second is None
+    assert database.get_balance(uid) == pytest.approx(75.50)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM payout_requests WHERE id = %s", (payout_id,))
+            assert cur.fetchone()["status"] == "cancelled_refunded"
+
+
+def test_payout_cancel_rolls_back_status_when_user_is_missing():
+    uid = _user_id()
+    payout_id = _create_payout(uid, 12.00)
+
+    assert database.cancel_payout_atomic(payout_id) is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM payout_requests WHERE id = %s", (payout_id,))
+            assert cur.fetchone()["status"] == "processing"
+
+
+def test_payout_completion_only_accepts_processing_and_known_statuses():
+    uid = _user_id()
+    _create_user(uid)
+    payout_id = _create_payout(uid)
+
+    assert database.complete_payout_request(payout_id, "completed_manual") is True
+    assert database.complete_payout_request(payout_id, "completed_sf") is False
+    with pytest.raises(ValueError):
+        database.complete_payout_request(payout_id, "pending")
+
