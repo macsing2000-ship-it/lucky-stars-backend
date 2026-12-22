@@ -1964,7 +1964,9 @@ def game_update(session_id: int, state: dict):
             conn.commit()
 
 def game_finish(session_id: int, status: str, payout: float, state: dict):
-    """Закрывает активную игру ровно один раз и начисляет выигрыш. Возвращает (закрыто_сейчас, баланс или None)."""
+    """Атомарно закрывает игру, начисляет выигрыш и переводит поставленный подарок."""
+    if status not in {"won", "lost", "refunded", "abandoned"}:
+        raise ValueError("bad game status")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -1976,10 +1978,77 @@ def game_finish(session_id: int, status: str, payout: float, state: dict):
                 return False, None
             balance = None
             if not row["demo"]:
-                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (payout, row["user_id"]))
-                balance = float(cursor.fetchone()["balance"])
+                gift_id = state.get("gift_id")
+                if gift_id:
+                    gift_status = "owned" if status == "refunded" else "wagered"
+                    cursor.execute(
+                        "UPDATE user_gifts SET status = %s WHERE id = %s AND user_id = %s AND status = 'staked' RETURNING id",
+                        (gift_status, gift_id, row["user_id"]),
+                    )
+                    if cursor.fetchone() is None:
+                        conn.rollback()
+                        return False, None
+                if payout:
+                    cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (payout, row["user_id"]))
+                    user = cursor.fetchone()
+                    if user is None:
+                        raise ValueError("user for game settlement not found")
+                    balance = float(user["balance"])
             conn.commit()
             return True, balance
+
+
+def game_start_with_gift(user_id: int, game: str, gift_id: int, bet_value: float, state: dict):
+    """Атомарно переводит подарок owned -> staked и создаёт игровую сессию."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"game-session:{user_id}:{game}",))
+            cursor.execute(
+                "SELECT id FROM game_sessions WHERE user_id = %s AND game = %s AND status = 'active' AND NOT demo LIMIT 1",
+                (user_id, game),
+            )
+            active = cursor.fetchone()
+            if active:
+                conn.rollback()
+                return "exists", active["id"]
+            cursor.execute(
+                "UPDATE user_gifts SET status = 'staked' WHERE id = %s AND user_id = %s AND status = 'owned' "
+                "AND (expires_at IS NULL OR expires_at > NOW()) RETURNING id",
+                (gift_id, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return "gift", None
+            state = {**state, "gift_id": gift_id, "kind": "gift"}
+            cursor.execute(
+                "INSERT INTO game_sessions (user_id, game, bet, demo, state) VALUES (%s, %s, %s, FALSE, %s) RETURNING id",
+                (user_id, game, bet_value, Json(state)),
+            )
+            sid = cursor.fetchone()["id"]
+            conn.commit()
+            return sid, None
+
+
+def recover_orphaned_staked_gifts() -> int:
+    """Возвращает owned подарки, оставшиеся staked без активной игровой сессии."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE user_gifts AS gift
+                SET status = 'owned'
+                WHERE gift.status = 'staked'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM game_sessions AS session
+                      WHERE session.status = 'active'
+                        AND session.state->>'gift_id' = gift.id::text
+                  )
+                RETURNING gift.id
+                """
+            )
+            count = len(cursor.fetchall())
+            conn.commit()
+            return count
 
 
 def get_week_deposits(user_id: int) -> float:
