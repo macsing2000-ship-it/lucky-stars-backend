@@ -1042,15 +1042,14 @@ async def start_handler(message: types.Message, command: CommandObject = None):
 
     user = database.get_or_create_user(user_id, uname, referrer_id)
 
-    # Билет пригласившему уже начислен внутри get_or_create_user (раньше тут начислялся второй раз).
-    # Уведомляем, только если реферал реально засчитан (пригласивший есть в базе).
+    # Пригласивший получает билет только после проверки активности и профиля реферала.
     if is_new and user.get("referrer_id") and bot:
         try:
             await bot.send_message(
                 user["referrer_id"],
                 f"🎉 <b>У вас новый реферал!</b>\n"
                 f"👤 Игрок: {h(uname if not message.from_user.username else '@' + uname)}\n"
-                f"🎟 Вам начислено <b>+{database.REF_TICKETS} 🎟</b>!",
+                f"⏳ Билет будет начислен после проверки активности друга.",
                 parse_mode="HTML"
             )
         except Exception:
@@ -1062,7 +1061,7 @@ async def start_handler(message: types.Message, command: CommandObject = None):
         f"💰 Твой баланс: <b>{user['balance']:.2f} ₽</b>\n"
         f"🎟 Билеты: <b>{user['tickets']} шт.</b>\n\n"
         f"👥 <b>Приглашай друзей:</b>\n"
-        f"Получай <b>{REF_PERCENT * 100:g}% от каждой их ставки</b> + <b>{database.REF_TICKETS} 🎟 за друга (сразу)!</b>\n\n"
+        f"Получай <b>{REF_PERCENT * 100:g}% от их ставок</b> + <b>{database.REF_TICKETS} 🎟 после проверки активности друга</b>.\n\n"
         + (f"🎁 <b>Приветственный бонус: {database.WELCOME_TICKETS + (database.REF_INVITEE_TICKETS if user.get('referrer_id') else 0)} 🎟</b> уже на твоём счету!\n\n" if is_new else "")
         + f"💳 Бонус к пополнению: <b>+{database.FIRST_DEPOSIT_BONUS_PCT * 100:g}%</b> на первое, затем <b>+{database.DEPOSIT_BONUS_PCT * 100:g}%</b> на каждое\n\n"
         f"👇 Нажми на кнопку ниже, чтобы открыть приложение:"
