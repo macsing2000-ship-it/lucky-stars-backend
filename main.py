@@ -845,9 +845,12 @@ async def handle_payout_action(callback: CallbackQuery):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
 
-    parts = callback.data.split(":")
-    action = parts[0]
-    req_id = int(parts[1])
+    match = re.fullmatch(r"(payout_sf|payout_manual|payout_cancel):([1-9][0-9]{0,17})", callback.data or "")
+    if not match:
+        await callback.answer("Некорректная команда выплаты.", show_alert=True)
+        return
+    action = match.group(1)
+    req_id = int(match.group(2))
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
@@ -885,8 +888,19 @@ async def handle_payout_action(callback: CallbackQuery):
         if success:
             with database.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE payout_requests SET status = 'completed_sf' WHERE id = %s", (p_id,))
+                    cur.execute(
+                        "UPDATE payout_requests SET status = 'completed_sf' WHERE id = %s AND status = 'processing' RETURNING id",
+                        (p_id,)
+                    )
+                    completed = cur.fetchone() is not None
                     conn.commit()
+            if not completed:
+                logger.critical("StarsFlow payment may have been sent but payout #%s was not in processing state", p_id)
+                await callback.message.reply(
+                    f"⚠️ StarsFlow сообщил об отправке по заявке #{p_id}, но статус не удалось подтвердить. "
+                    "Не повторяйте выплату; требуется ручная сверка."
+                )
+                return
 
             new_text = (
                 f"{callback.message.html_text}\n\n"
@@ -932,8 +946,15 @@ async def handle_payout_action(callback: CallbackQuery):
     elif action == "payout_manual":
         with database.get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE payout_requests SET status = 'completed_manual' WHERE id = %s", (p_id,))
+                cur.execute(
+                    "UPDATE payout_requests SET status = 'completed_manual' WHERE id = %s AND status = 'processing' RETURNING id",
+                    (p_id,)
+                )
+                completed = cur.fetchone() is not None
                 conn.commit()
+        if not completed:
+            await callback.answer("Не удалось подтвердить статус заявки. Проверьте её вручную.", show_alert=True)
+            return
 
         new_text = (
             f"{callback.message.html_text}\n\n"
@@ -963,11 +984,11 @@ async def handle_payout_action(callback: CallbackQuery):
         await callback.answer("Заявка отмечена выполненной!")
 
     elif action == "payout_cancel":
-        database.update_user_balance(u_id, float(cost))
-        with database.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE payout_requests SET status = 'cancelled_refunded' WHERE id = %s", (p_id,))
-                conn.commit()
+        refund = database.cancel_payout_atomic(p_id)
+        if refund is None:
+            await callback.answer("Не удалось отменить заявку или вернуть средства. Нужна ручная проверка.", show_alert=True)
+            return
+        cost = float(refund["cost"])
 
         new_text = (
             f"{callback.message.html_text}\n\n"
