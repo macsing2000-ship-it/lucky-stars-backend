@@ -2848,6 +2848,8 @@ async def create_stars_invoice(req: InvoiceRequest, x_telegram_init_data: str = 
         raise HTTPException(status_code=500, detail="Бот не инициализирован")
     if req.stars < 10:
         raise HTTPException(status_code=400, detail="Минимум 10 звезд")
+    if req.stars > 999999:
+        raise HTTPException(status_code=400, detail="Максимум 999999 звезд за один инвойс")
     if STARS_INVOICE_MAX and req.stars > STARS_INVOICE_MAX:
         raise HTTPException(status_code=400, detail=f"Максимум {STARS_INVOICE_MAX} звезд за раз")
 
