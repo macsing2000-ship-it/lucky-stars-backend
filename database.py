@@ -637,6 +637,39 @@ def create_shop_order_atomic(user_id: int, username: str, gift_name: str, ticket
             conn.commit()
             return {"order_id": int(order["id"]), "tickets": int(user["tickets"])}
 
+
+def cancel_shop_order_atomic(order_id: int):
+    """Атомарно отменяет заказ в processing и возвращает билеты ровно один раз."""
+    if order_id <= 0:
+        return None
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE shop_orders SET status = 'cancelled' "
+                "WHERE id = %s AND status = 'processing' "
+                "RETURNING user_id, ticket_cost",
+                (order_id,),
+            )
+            order = cursor.fetchone()
+            if not order:
+                conn.rollback()
+                return None
+            user_id = order["user_id"]
+            ticket_cost = int(order["ticket_cost"])
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
+                (ticket_cost, user_id),
+            )
+            user = cursor.fetchone()
+            if not user:
+                raise RuntimeError("Не найден пользователь для возврата билетов")
+            conn.commit()
+            return {
+                "user_id": int(user_id),
+                "ticket_cost": ticket_cost,
+                "tickets": int(user["tickets"]),
+            }
+
 _CLAIMABLE_TABLES = ("payout_requests", "shop_orders")
 
 def claim_request(table: str, req_id: int) -> bool:
