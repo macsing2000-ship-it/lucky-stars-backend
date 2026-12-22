@@ -1,6 +1,6 @@
 # Lucky Stars — security audit report
 
-Date: 2026-12-21  
+Date: 2026-12-22  
 Reviewed base: `main` at `03d34283574ba6455a9bb6e35d16e3b69bf66b8f`  
 Remediation branch: `audit/security-hardening-2026-12-21`
 
@@ -67,13 +67,22 @@ The existing referral approval condition allowed Premium alone to satisfy the pr
 
 **Remediation in branch:** Premium remains available as profile metadata but no longer independently qualifies a referral. Existing activity-day and profile/gift checks remain.
 
+### High — Crash gift stake and settlement were not atomic
+Crash gift bets changed a gift from `owned` to `staked` separately from creating the game session. On win/loss/refund, the game session and gift status were also updated in separate transactions. A crash between these writes could strand a gift in `staked` or leave a completed session with a mismatched gift state.
+
+**Remediation in branch:** gift staking and session creation now share a transaction; game completion and gift transition (`staked -> wagered/owned`) are atomic. Startup recovery returns orphaned staked gifts that have no active session. Regression tests cover duplicate starts, win/loss settlement, refund, and orphan recovery.
+
+### Medium — Monetary columns used floating-point storage
+The users' balance, referral earnings, game costs, and promo-code RUB amounts used PostgreSQL `REAL`, which stores binary floating-point values and is unsuitable for exact currency arithmetic.
+
+**Remediation in branch:** these columns now use fixed-precision `NUMERIC` with two decimal places. An idempotent schema migration converts existing `REAL` values by rounding to kopecks. A schema test verifies the resulting types.
+
 ## Additional risks not changed automatically
 
-1. **Money precision:** the users' balance column is declared as PostgreSQL `REAL`. This is floating-point storage and is not ideal for a monetary ledger. A safe conversion to `NUMERIC` needs a reviewed migration and reconciliation plan; it was not changed automatically.
-2. **Crash game state is process-local:** the shared round and bets are held in Python memory. This assumes one application worker/instance. Multiple workers or horizontal scaling can produce divergent round state. A shared Redis/PostgreSQL round coordinator is needed before scaling.
-3. **Visit-task proof:** visit tasks are validated by a server-side start timestamp and wait duration, not proof that the external destination was actually visited. This is a limited reward-abuse surface, especially if accounts can be automated.
-4. **Dependency reproducibility:** `requirements.txt` does not pin most package versions. Pinning should be done against the versions validated in the deployment environment, not guessed.
-5. **Production configuration and secrets:** repository review cannot establish the actual Render environment values or whether secrets were ever committed in earlier Git history. Check secret names/configuration in Render without sharing secret values.
+1. **Crash game state is process-local:** the shared round, timer, and live bets remain in Python memory. The current design assumes one application worker/instance. Multiple workers or horizontal scaling can produce divergent rounds and cashout state. A shared PostgreSQL/Redis round coordinator is required before scaling.
+2. **Visit-task proof:** visit tasks are validated by a server-side start timestamp and wait duration, not proof that the external destination was actually visited. This is a limited reward-abuse surface, especially if accounts can be automated.
+3. **Dependency reproducibility:** `requirements.txt` does not pin most package versions. Pinning should be done against the exact versions validated for the production deployment, not guessed. The CI currently installs the latest compatible versions at run time.
+4. **Production configuration and secrets:** repository review cannot establish the actual Render environment values or whether secrets were ever committed in earlier Git history. Check secret names/configuration in Render without sharing secret values. The tracked-file scan found no obvious hard-coded bot token, private key, or production database URL; Git history and external deployment settings were not audited.
 
 ## Existing positive controls
 
@@ -86,9 +95,9 @@ The existing referral approval condition allowed Premium alone to satisfy the pr
 
 ## Validation status
 
-Regression tests were added for initData signature/time checks, Stars payment idempotency, gift-sale atomicity, shop order atomicity, and concurrent game starts. GitHub Actions is configured to run the full test suite for the audit branch.
+Regression tests now cover initData signature/time checks, Stars payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, and fixed-precision money columns. GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch.
 
-The test run must finish successfully before these changes are considered validated. Static review is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
+The latest workflow run must finish successfully before these changes are considered validated. Static review is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
 
 ## Deployment safety
 
