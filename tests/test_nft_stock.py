@@ -599,3 +599,96 @@ def test_gram_payment_credit_and_bonus_are_atomic_and_idempotent():
     assert log_count == 1
     assert payment_status == "done"
 
+def test_daily_case_open_is_atomic_under_parallel_requests():
+    uid = _user_id()
+    _create_user(uid, balance=0.0)
+    prizes = [{
+        "type": "rub", "amount": 1.0, "title": "1 RUB", "icon": "₽",
+        "weight": 10000, "value": 1.0,
+    }]
+
+    def open_daily():
+        try:
+            return database.open_case_atomic(uid, f"player{uid}", "daily", 0, prizes, 0, daily=True)
+        except database.DailyCaseUnavailable:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: open_daily(), range(2)))
+
+    assert sum(result is not None for result in results) == 1
+    status = database.get_daily_case_status(uid)
+    assert status["can_open"] is False
+    assert status["seconds_left"] > 0
+
+
+def test_daily_bonus_is_claimable_only_once_under_parallel_requests():
+    uid = _user_id()
+    _create_user(uid, balance=0.0)
+    rewards = [(1, 0.50), (2, 1.00), (3, 1.50)]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: database.claim_daily_bonus(uid, rewards), range(2)))
+
+    assert sum(bool(result.get("success")) for result in results) == 1
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets, balance, daily_streak FROM users WHERE user_id = %s", (uid,))
+            user = cur.fetchone()
+    assert user["tickets"] == 1
+    assert float(user["balance"]) == pytest.approx(0.50)
+    assert user["daily_streak"] == 1
+
+
+def test_referral_approval_awards_ticket_once_and_rejection_is_final():
+    inviter, approved_friend, rejected_friend = _user_id(), _user_id() + 1, _user_id() + 2
+    _create_user(inviter, balance=0.0)
+    _create_user(approved_friend, balance=0.0)
+    _create_user(rejected_friend, balance=0.0)
+
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET referrer_id = %s, ref_reward_status = 'pending' WHERE user_id IN (%s, %s)",
+                (inviter, approved_friend, rejected_friend),
+            )
+        conn.commit()
+
+    first = database.review_referral(approved_friend, True)
+    second = database.review_referral(approved_friend, True)
+    rejected = database.review_referral(rejected_friend, False)
+    rejected_again = database.review_referral(rejected_friend, True)
+
+    assert first and first["approved"] is True
+    assert second is None
+    assert rejected and rejected["approved"] is False
+    assert rejected_again is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets FROM users WHERE user_id = %s", (inviter,))
+            assert cur.fetchone()["tickets"] == database.REF_TICKETS
+            cur.execute(
+                "SELECT user_id, ref_reward_status FROM users WHERE user_id IN (%s, %s)",
+                (approved_friend, rejected_friend),
+            )
+            statuses = {row["user_id"]: row["ref_reward_status"] for row in cur.fetchall()}
+    assert statuses[approved_friend] == "approved"
+    assert statuses[rejected_friend] == "rejected"
+
+
+def test_referral_approval_rolls_back_if_inviter_is_missing():
+    invitee, missing_inviter = _user_id(), _user_id() + 10_000_000
+    _create_user(invitee, balance=0.0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET referrer_id = %s, ref_reward_status = 'pending' WHERE user_id = %s",
+                (missing_inviter, invitee),
+            )
+        conn.commit()
+
+    assert database.review_referral(invitee, True) is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT ref_reward_status FROM users WHERE user_id = %s", (invitee,))
+            assert cur.fetchone()["ref_reward_status"] == "pending"
