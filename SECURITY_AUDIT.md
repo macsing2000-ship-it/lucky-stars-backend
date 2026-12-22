@@ -82,6 +82,11 @@ Crash gift bets changed a gift from `owned` to `staked` separately from creating
 
 **Remediation in branch:** gift staking and session creation now share a transaction; game completion and gift transition (`staked -> wagered/owned`) are atomic. Startup recovery returns orphaned staked gifts that have no active session. Regression tests cover duplicate starts, win/loss settlement, refund, and orphan recovery.
 
+### Medium — admin balance/ticket adjustments accepted unsafe values
+Admin adjustment paths could accept negative values in the wrong operation: a negative `/take` amount could increase a user's balance, and a negative ticket count could reduce tickets without a dedicated debit check. Non-finite numeric values were also not consistently rejected before reaching PostgreSQL.
+
+**Remediation in branch:** balance credit/set operations reject negative and non-finite values; admin debits use the conditional atomic spend function so the balance cannot become negative; ticket grants require a positive integer. Added regression coverage for invalid balance/ticket mutation values.
+
 ### Medium — Monetary columns used floating-point storage
 The users' balance, referral earnings, game costs, and promo-code RUB amounts used PostgreSQL `REAL`, which stores binary floating-point values and is unsuitable for exact currency arithmetic.
 
@@ -107,7 +112,7 @@ The users' balance, referral earnings, game costs, and promo-code RUB amounts us
 
 Regression tests cover initData signature/time checks, Stars and GRAM payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, fixed-precision money columns, concurrent daily-case/daily-bonus claims, and referral approval/rejection idempotency. Five additional PostgreSQL regression tests were added after the last confirmed CI run; they still require a successful CI execution. GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch and includes a `pip-audit` dependency scan. The dependency scan completed with **no known vulnerabilities found** for the versions resolved by CI; because most direct requirements remain unpinned, this is not a guarantee about a different production environment or a future resolution.
 
-The last confirmed workflow run before the four new regression tests completed successfully: Python compilation, dependency audit, MTProto type checks, FastAPI/PostgreSQL import, and all 29 then-existing tests passed. The dependency audit reported no known vulnerabilities in the versions resolved by that run. The newer referral/daily-case test additions have not yet been confirmed by CI. Static/CI validation is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
+The last confirmed workflow run before the five new regression tests completed successfully: Python compilation, dependency audit, MTProto type checks, FastAPI/PostgreSQL import, and all 29 then-existing tests passed. The dependency audit reported no known vulnerabilities in the versions resolved by that run. The newer referral/daily-case test additions have not yet been confirmed by CI. Static/CI validation is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
 
 ## Deployment safety
 
