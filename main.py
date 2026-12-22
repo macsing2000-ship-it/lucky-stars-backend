@@ -1604,9 +1604,32 @@ async def successful_payment(message: types.Message):
 
     stars_amount = payment.total_amount  # фактически оплаченная сумма из Telegram
 
+    # Повторно проверяем данные уже подтверждённого платежа перед зачислением.
+    payload = payment.invoice_payload or ""
+    payload_match = re.fullmatch(r"stars_([1-9][0-9]{0,5})", payload)
+    charge_id = (payment.telegram_payment_charge_id or "").strip()
+    payment_valid = (
+        payment.currency == "XTR"
+        and payload_match is not None
+        and int(payload_match.group(1)) == int(stars_amount)
+        and (not STARS_INVOICE_MAX or int(stars_amount) <= STARS_INVOICE_MAX)
+        and bool(charge_id)
+        and int(stars_amount) > 0
+    )
+    if not payment_valid:
+        logger.error(
+            "Отклонено некорректное successful_payment: user_id=%s, currency=%s, amount=%s",
+            user_id, payment.currency, stars_amount
+        )
+        await notify_admins(
+            f"⚠️ <b>Некорректное уведомление об оплате Stars</b>\n"
+            f"Пользователь ID: <code>{user_id}</code>. Зачисление не выполнено."
+        )
+        return
+
     # Платёж, баланс и бонус пополнения фиксируются одной транзакцией.
     rub_added = stars_amount * STARS_DEPOSIT_RATE
-    credit = database.credit_stars_payment(user_id, payment.telegram_payment_charge_id, stars_amount, rub_added)
+    credit = database.credit_stars_payment(user_id, charge_id, stars_amount, rub_added)
     if not credit["credited"]:
         logger.warning(f"Повторный апдейт оплаты {payment.telegram_payment_charge_id} — пропущен")
         return
