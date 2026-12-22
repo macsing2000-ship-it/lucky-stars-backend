@@ -2213,18 +2213,9 @@ async def verify_sub_task(req: TaskVerifyRequest, x_telegram_init_data: str = He
     try:
         member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=req.user_id)
         if member.status in ["member", "administrator", "creator"]:
-            with database.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, 'sub_channel') ON CONFLICT DO NOTHING RETURNING user_id",
-                        (req.user_id,)
-                    )
-                    first_time = cur.fetchone() is not None
-                    conn.commit()
+            first_time = database.task_complete_tickets(req.user_id, "sub_channel", 1)
             if not first_time:
                 return {"success": False, "error": "Награда за это задание уже получена!"}
-
-            database.add_user_tickets(req.user_id, 1)
             return {"success": True, "message": "Билет успешно начислен!"}
         else:
             return {"success": False, "error": "Вы еще не подписаны на канал!"}
