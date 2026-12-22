@@ -692,3 +692,26 @@ def test_referral_approval_rolls_back_if_inviter_is_missing():
         with conn.cursor() as cur:
             cur.execute("SELECT ref_reward_status FROM users WHERE user_id = %s", (invitee,))
             assert cur.fetchone()["ref_reward_status"] == "pending"
+
+def test_balance_and_ticket_mutators_reject_invalid_values():
+    uid = _user_id()
+    _create_user(uid, balance=50.0)
+
+    for amount in (-1.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            database.update_user_balance(uid, amount)
+        with pytest.raises(ValueError):
+            database.set_user_balance(uid, amount)
+
+    for count in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            database.add_user_tickets(uid, count)
+
+    assert database.try_spend_balance(uid, float("nan")) is None
+    assert database.try_spend_balance(uid, float("inf")) is None
+    assert database.try_spend_tickets(uid, -1) is None
+    assert database.get_balance(uid) == pytest.approx(50.0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets FROM users WHERE user_id = %s", (uid,))
+            assert cur.fetchone()["tickets"] == 0
