@@ -67,10 +67,15 @@ The diagnostic endpoint was unauthenticated and could trigger multiple upstream 
 
 **Remediation in branch:** the endpoint now requires signed Telegram initData from an administrator.
 
-### Product logic mismatch — Premium could qualify a referral by itself
-The existing referral approval condition allowed Premium alone to satisfy the profile check. That does not match the project's stated referral rule that Premium should not be a qualification criterion.
+### Product logic mismatch — referral reward messages did not match qualification rules
+The referral creation and referral-screen messages claimed that the inviter received a ticket immediately, while the actual implementation delayed the reward until activity and profile checks passed. This could mislead users about when rewards are granted.
 
-**Remediation in branch:** Premium remains available as profile metadata but no longer independently qualifies a referral. Existing activity-day and profile/gift checks remain.
+**Remediation in branch:** messages now correctly explain that the inviter's ticket is granted only after the invited user's activity/profile check. Premium remains available as profile metadata but does not independently qualify a referral. Existing activity-day and profile/gift checks remain.
+
+### Medium — referral rejection was not persisted
+The referral review function returned a rejection result without changing the pending status. A rejected referral could therefore be checked and approved later, contrary to a final rejection decision. Approval also needed to roll back if the inviter row was missing.
+
+**Remediation in branch:** rejection now transitions `pending -> rejected`; approval and inviter ticket credit are committed atomically, and the approval is rolled back if the inviter cannot be credited. Added regression tests cover one-time approval, final rejection, and missing-inviter rollback.
 
 ### High — Crash gift stake and settlement were not atomic
 Crash gift bets changed a gift from `owned` to `staked` separately from creating the game session. On win/loss/refund, the game session and gift status were also updated in separate transactions. A crash between these writes could strand a gift in `staked` or leave a completed session with a mismatched gift state.
@@ -100,9 +105,9 @@ The users' balance, referral earnings, game costs, and promo-code RUB amounts us
 
 ## Validation status
 
-Regression tests now cover initData signature/time checks, Stars and GRAM payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, and fixed-precision money columns (29 tests across the auth and PostgreSQL suites). GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch and includes a `pip-audit` dependency scan. The dependency scan completed with **no known vulnerabilities found** for the versions resolved by CI; because most direct requirements remain unpinned, this is not a guarantee about a different production environment or a future resolution.
+Regression tests cover initData signature/time checks, Stars and GRAM payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, fixed-precision money columns, concurrent daily-case/daily-bonus claims, and referral approval/rejection idempotency. Four additional PostgreSQL regression tests were added after the last confirmed CI run; they still require a successful CI execution. GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch and includes a `pip-audit` dependency scan. The dependency scan completed with **no known vulnerabilities found** for the versions resolved by CI; because most direct requirements remain unpinned, this is not a guarantee about a different production environment or a future resolution.
 
-The latest workflow run completed successfully: Python compilation, dependency audit, MTProto type checks, FastAPI/PostgreSQL import, and all 29 tests passed. The dependency audit reported no known vulnerabilities in the versions resolved by CI. Static/CI validation is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
+The last confirmed workflow run before the four new regression tests completed successfully: Python compilation, dependency audit, MTProto type checks, FastAPI/PostgreSQL import, and all 29 then-existing tests passed. The dependency audit reported no known vulnerabilities in the versions resolved by that run. The newer referral/daily-case test additions have not yet been confirmed by CI. Static/CI validation is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
 
 ## Deployment safety
 
