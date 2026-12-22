@@ -36,7 +36,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS users (
                     user_id BIGINT PRIMARY KEY,
                     username TEXT,
-                    balance REAL DEFAULT 0.0,
+                    balance NUMERIC(14, 2) DEFAULT 0.00,
                     tickets INTEGER DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
@@ -45,7 +45,7 @@ def init_db():
             # Авто-миграция недостающих колонок для имеющихся таблиц
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer_id BIGINT DEFAULT NULL;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_count INTEGER DEFAULT 0;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0.0;")
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned NUMERIC(14, 2) DEFAULT 0.00;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS has_deposited BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited NUMERIC(14, 2) DEFAULT 0;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url TEXT;")
@@ -73,7 +73,7 @@ def init_db():
                     username TEXT,
                     stars INTEGER,
                     chance INTEGER,
-                    cost REAL,
+                    cost NUMERIC(12, 2),
                     is_win INTEGER,
                     tickets_won INTEGER DEFAULT 0,
                     recipient TEXT,
@@ -116,7 +116,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS promo_codes (
                     code TEXT PRIMARY KEY,
                     tickets INTEGER DEFAULT 0,
-                    rub REAL DEFAULT 0,
+                    rub NUMERIC(12, 2) DEFAULT 0.00,
                     max_uses INTEGER DEFAULT 0,
                     used INTEGER DEFAULT 0,
                     expires_at TIMESTAMP,
@@ -131,6 +131,45 @@ def init_db():
                     used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (code, user_id)
                 );
+            """)
+            # Денежные суммы должны храниться в decimal, а не в binary floating point.
+            # Для существующих таблиц выполняем округление до копеек только если колонка ещё REAL.
+            cursor.execute("""
+                DO $
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema() AND table_name = 'users'
+                          AND column_name = 'balance' AND data_type = 'real'
+                    ) THEN
+                        ALTER TABLE users ALTER COLUMN balance TYPE NUMERIC(14, 2)
+                        USING ROUND(balance::numeric, 2);
+                    END IF;
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema() AND table_name = 'users'
+                          AND column_name = 'ref_earned' AND data_type = 'real'
+                    ) THEN
+                        ALTER TABLE users ALTER COLUMN ref_earned TYPE NUMERIC(14, 2)
+                        USING ROUND(ref_earned::numeric, 2);
+                    END IF;
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema() AND table_name = 'games'
+                          AND column_name = 'cost' AND data_type = 'real'
+                    ) THEN
+                        ALTER TABLE games ALTER COLUMN cost TYPE NUMERIC(12, 2)
+                        USING ROUND(cost::numeric, 2);
+                    END IF;
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema() AND table_name = 'promo_codes'
+                          AND column_name = 'rub' AND data_type = 'real'
+                    ) THEN
+                        ALTER TABLE promo_codes ALTER COLUMN rub TYPE NUMERIC(12, 2)
+                        USING ROUND(rub::numeric, 2);
+                    END IF;
+                END $;
             """)
             # Пополнения через Gram (TON Connect): намерение -> зачисление по найденной транзакции
             cursor.execute("""
