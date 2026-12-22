@@ -102,7 +102,7 @@ The users' balance, referral earnings, game costs, and promo-code RUB amounts us
 
 Regression tests now cover initData signature/time checks, Stars and GRAM payment idempotency, gift-sale atomicity, shop order creation/cancellation, concurrent game starts, task rewards, payout cancellation, Crash gift start/settlement/recovery, and fixed-precision money columns (29 tests across the auth and PostgreSQL suites). GitHub Actions runs the full PostgreSQL-backed test suite on the audit branch and includes a `pip-audit` dependency scan. The dependency scan completed with **no known vulnerabilities found** for the versions resolved by CI; because most direct requirements remain unpinned, this is not a guarantee about a different production environment or a future resolution.
 
-The latest workflow run must finish successfully before these changes are considered validated. Static review is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
+The latest workflow run completed successfully: Python compilation, dependency audit, MTProto type checks, FastAPI/PostgreSQL import, and all 29 tests passed. The dependency audit reported no known vulnerabilities in the versions resolved by CI. Static/CI validation is not a substitute for staging tests of Telegram webhook delivery, Stars invoices, TON/GRAM transfers, NFT MTProto delivery, and the full Mini App flow.
 
 ## Deployment safety
 
