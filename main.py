@@ -683,27 +683,36 @@ async def handle_shop_action(callback: CallbackQuery):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
 
-    parts = callback.data.split(":")
-    action = parts[0]
-    order_id = int(parts[1])
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or parts[0] not in ("shop_confirm", "shop_cancel") or not parts[1].isdigit():
+        await callback.answer("Некорректная команда", show_alert=True)
+        return
+    action, order_id_raw = parts
+    order_id = int(order_id_raw)
+    if order_id <= 0:
+        await callback.answer("Некорректный ID заказа", show_alert=True)
+        return
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, user_id, username, gift_name, ticket_cost, status FROM shop_orders WHERE id = %s", (order_id,))
+            cur.execute(
+                "SELECT id, user_id, username, gift_name, ticket_cost, status "
+                "FROM shop_orders WHERE id = %s",
+                (order_id,),
+            )
             req = cur.fetchone()
 
     if not req:
         await callback.answer("Заказ не найден в базе!", show_alert=True)
         return
 
-    o_id = req[0] if isinstance(req, tuple) else req["id"]
-    u_id = req[1] if isinstance(req, tuple) else req["user_id"]
-    uname = req[2] if isinstance(req, tuple) else req["username"]
-    gift = req[3] if isinstance(req, tuple) else req["gift_name"]
-    cost = req[4] if isinstance(req, tuple) else req["ticket_cost"]
-    status = req[5] if isinstance(req, tuple) else req["status"]
-
-    if status != 'pending':
+    o_id = req["id"]
+    u_id = req["user_id"]
+    uname = req["username"] or ""
+    gift = req["gift_name"]
+    cost = int(req["ticket_cost"])
+    status = req["status"]
+    if status != "pending":
         await callback.answer(f"Этот заказ уже обработан (статус: {status})!", show_alert=True)
         return
     if not database.claim_request("shop_orders", o_id):
@@ -716,66 +725,68 @@ async def handle_shop_action(callback: CallbackQuery):
     if action == "shop_confirm":
         with database.get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE shop_orders SET status = 'completed' WHERE id = %s", (o_id,))
+                cur.execute(
+                    "UPDATE shop_orders SET status = 'completed' "
+                    "WHERE id = %s AND status = 'processing' RETURNING id",
+                    (o_id,),
+                )
+                updated = cur.fetchone()
+                if not updated:
+                    await callback.answer("Статус заказа уже изменён", show_alert=True)
+                    return
                 conn.commit()
 
         new_text = (
-            f"{callback.message.html_text}\n\n"
-            f"✅ <b>ВЫДАНО ВРУЧНУЮ</b>\n"
+            f"{callback.message.html_text}\\n\\n"
+            f"✅ <b>ВЫДАНО ВРУЧНУЮ</b>\\n"
             f"👤 Отметил админ: {admin_mention}"
         )
         await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
-
-        # Отправляем уведомление пользователю
         if bot:
             try:
                 await bot.send_message(
                     u_id,
-                    f"🎉 <b>Ваш подарок успешно отправлен!</b>\n\n"
-                    f"🎁 Товар: <b>{gift}</b>\n"
+                    f"🎉 <b>Ваш подарок успешно отправлен!</b>\\n\\n"
+                    f"🎁 Товар: <b>{h(gift)}</b>\\n"
                     f"Администратор отправил подарок на ваш аккаунт!",
-                    parse_mode="HTML"
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass
-
-        # Публикуем в канал выплат
         await post_to_payout_channel(
-            f"🎁 <b>ВЫДАЧА ПОДАРКА ИЗ МАГАЗИНА</b>\n\n"
-            f"👤 Игрок: @{h(clean_uname)}\n"
-            f"🛍 Товар: <b>{gift}</b>\n"
-            f"🎟 Обменено билетов: <b>{cost} шт.</b>\n"
+            f"🎁 <b>ВЫДАЧА ПОДАРКА ИЗ МАГАЗИНА</b>\\n\\n"
+            f"👤 Игрок: @{h(clean_uname)}\\n"
+            f"🛍 Товар: <b>{h(gift)}</b>\\n"
+            f"🎟 Обменено билетов: <b>{cost} шт.</b>\\n"
             f"Статус: ✅ Выдано"
         )
         await callback.answer("Подарок отмечен как выданный!")
+        return
 
-    elif action == "shop_cancel":
-        # Возвращаем билеты
-        database.add_user_tickets(u_id, cost)
-        with database.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE shop_orders SET status = 'cancelled' WHERE id = %s", (o_id,))
-                conn.commit()
+    # Отмена заказа и возврат билетов выполняются в одной транзакции БД.
+    refunded = database.cancel_shop_order_atomic(o_id)
+    if not refunded:
+        await callback.answer("Не удалось отменить заказ: статус уже изменён", show_alert=True)
+        return
 
-        new_text = (
-            f"{callback.message.html_text}\n\n"
-            f"❌ <b>ОТКЛОНЕНО С ВОЗВРАТОМ</b>\n"
-            f"👤 Отклонил админ: {admin_mention}\n"
-            f"🎟 Возвращено билетов: <b>{cost} шт.</b>"
-        )
-        await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
-
-        if bot:
-            try:
-                await bot.send_message(
-                    u_id,
-                    f"⚠️ <b>Заказ подарка \"{gift}\" отменён.</b>\n\n"
-                    f"🎟 Вам возвращено: <b>+{cost} билетов</b>.",
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-        await callback.answer("Заказ отменён, билеты возвращены игроку!")
+    new_text = (
+        f"{callback.message.html_text}\\n\\n"
+        f"❌ <b>ОТКЛОНЕНО С ВОЗВРАТОМ</b>\\n"
+        f"👤 Отклонил админ: {admin_mention}\\n"
+        f"🎟 Возвращено билетов: <b>{refunded['ticket_cost']} шт.</b>"
+    )
+    await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
+    if bot:
+        try:
+            await bot.send_message(
+                refunded["user_id"],
+                f"⚠️ <b>Заказ подарка \"{h(gift)}\" отменён.</b>\\n\\n"
+                f"🎟 Вам возвращено: <b>+{refunded['ticket_cost']} билетов</b>.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    await callback.answer("Заказ отменён, билеты возвращены игроку!")
 
 
 # ----------------- ВЫДАЧА ПОДАРКОВ ИЗ ИНВЕНТАРЯ (ЕЖЕДНЕВНЫЙ КЕЙС) -----------------
