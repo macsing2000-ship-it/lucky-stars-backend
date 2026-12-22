@@ -2017,6 +2017,9 @@ async def lifespan(app: FastAPI):
     try:
         for s in database.active_sessions("crash"):      # раунды живут в памяти: после перезапуска ставки возвращаем
             _crash_refund(s)
+        recovered = database.recover_orphaned_staked_gifts()
+        if recovered:
+            logger.warning("Crash recovery: returned %s orphaned staked gifts", recovered)
     except Exception as e:
         logger.warning(f"Возврат ставок краша: {e}")
     crash_task = asyncio.create_task(crash_round_loop())
@@ -2456,21 +2459,18 @@ def _mask(username: str) -> str:
     return "@" + username[:3] + "***" if username else "Игрок***"
 
 def _crash_refund(s):
-    """Возвращает ставку (после сбоя или перезапуска сервера)."""
+    """Возвращает ставку и подарок одной транзакцией после сбоя или перезапуска."""
     st = s["state"]
-    if st.get("gift_id") and not s["demo"]:
-        database.take_gift(st["gift_id"], "staked", "owned", s["user_id"])
-        database.game_finish(s["id"], "refunded", 0.0, st)
-    else:
-        database.game_finish(s["id"], "refunded", 0.0 if st.get("kind") == "gift" else s["bet"], st)
+    database.game_finish(s["id"], "refunded", 0.0 if st.get("kind") == "gift" else s["bet"], st)
 
 def _crash_win(b, mult):
     payout = _pay(b["amount"], mult)
-    done, bal = database.game_finish(b["sid"], "won", payout, {"round": CR["id"], "mult": mult})
+    state = {"round": CR["id"], "mult": mult}
+    if b.get("gift_id") and not b["demo"]:
+        state["gift_id"] = b["gift_id"]
+    done, bal = database.game_finish(b["sid"], "won", payout, state)
     if done:
         b.update(status="won", mult=mult, payout=payout, balance=bal)
-        if b.get("gift_id") and not b["demo"]:
-            database.take_gift(b["gift_id"], "staked", "wagered", b["user_id"])
     return done
 
 def _crash_settle_autos(el: float):
@@ -2481,10 +2481,12 @@ def _crash_settle_autos(el: float):
 def _crash_settle_end():
     for b in list(CR["bets"].values()):
         if b["status"] == "active":
-            database.game_finish(b["sid"], "lost", 0.0, {"round": CR["id"], "crash": CR["crash"]})
-            b.update(status="lost", mult=None, payout=0.0)
+            state = {"round": CR["id"], "crash": CR["crash"]}
             if b.get("gift_id") and not b["demo"]:
-                database.take_gift(b["gift_id"], "staked", "wagered", b["user_id"])
+                state["gift_id"] = b["gift_id"]
+            done, _ = database.game_finish(b["sid"], "lost", 0.0, state)
+            if done:
+                b.update(status="lost", mult=None, payout=0.0)
 
 async def _crash_play_round():
     seed = secrets.token_hex(32)
@@ -2545,14 +2547,13 @@ async def crash_bet(req: CrashBet, x_telegram_init_data: str = Header(default=""
         if g["value"] / STAR_PRICE_RUB < CRASH_GIFT_MIN_STARS - 0.01:
             raise HTTPException(status_code=400, detail=f"Подарок должен стоить от {CRASH_GIFT_MIN_STARS} ⭐")
         amount = round(g["value"] * (PAID_GIFT_SELL_RATE if g["source"] == "paid" else GIFT_SELL_RATE), 2)
-        if not database.take_gift(req.gift_id, "owned", "staked", req.user_id):
-            raise HTTPException(status_code=400, detail="Подарок уже недоступен")
         state.update(kind="gift", gift_id=req.gift_id)
         gift_info = {"name": g["name"], "icon": g["icon"]}
-        sid, bal = database.game_start(req.user_id, "crash", amount, state, False, charge=False)
-        if sid in ("exists", "funds"):
-            database.take_gift(req.gift_id, "staked", "owned", req.user_id)
-            raise HTTPException(status_code=409, detail="Не удалось принять ставку")
+        sid, bal = database.game_start_with_gift(req.user_id, "crash", req.gift_id, amount, state)
+        if sid == "exists":
+            raise HTTPException(status_code=409, detail="У вас уже есть активная ставка")
+        if sid == "gift":
+            raise HTTPException(status_code=400, detail="Подарок уже недоступен")
     else:
         amount = _bet(req.bet)
         if amount < CRASH_MIN_BET:
