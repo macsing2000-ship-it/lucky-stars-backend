@@ -511,3 +511,30 @@ def test_game_finish_refund_returns_staked_gift_once():
             cur.execute("SELECT status FROM user_gifts WHERE id = %s", (gift_id,))
             assert cur.fetchone()["status"] == "owned"
 
+def test_money_columns_use_fixed_precision_numeric_types():
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT table_name, column_name, data_type, numeric_scale
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND (table_name, column_name) IN (
+                    ('users', 'balance'),
+                    ('users', 'ref_earned'),
+                    ('games', 'cost'),
+                    ('promo_codes', 'rub')
+                  )
+                """
+            )
+            rows = {(r["table_name"], r["column_name"]): r for r in cur.fetchall()}
+    assert set(rows) == {
+        ("users", "balance"),
+        ("users", "ref_earned"),
+        ("games", "cost"),
+        ("promo_codes", "rub"),
+    }
+    for row in rows.values():
+        assert row["data_type"] == "numeric"
+        assert row["numeric_scale"] == 2
+
