@@ -562,3 +562,40 @@ def test_orphaned_staked_gift_recovery_only_returns_gifts_without_active_session
     assert statuses[orphan_id] == "owned"
     assert statuses[active_id] == "staked"
 
+def test_gram_payment_credit_and_bonus_are_atomic_and_idempotent():
+    uid = _user_id()
+    _create_user(uid, balance=0.0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO gram_deposits (user_id, comment, amount_nano, rate_rub, status, expires_at)
+                VALUES (%s, %s, 1000000000, 100.0, 'pending', NOW() + INTERVAL '30 minutes')
+                RETURNING id
+                """,
+                (uid, f"gram-test-{uid}"),
+            )
+            intent_id = cur.fetchone()["id"]
+        conn.commit()
+
+    first = database.gram_credit(intent_id, f"tx-test-{uid}", 1000000000, 100.0)
+    second = database.gram_credit(intent_id, f"tx-test-{uid}", 1000000000, 100.0)
+
+    assert first["user_id"] == uid
+    assert first["was_first"] is True
+    assert first["bonus"] == pytest.approx(10.0)
+    assert second is None
+    assert database.get_balance(uid) == pytest.approx(110.0)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT total_deposited, has_deposited FROM users WHERE user_id = %s", (uid,))
+            user = cur.fetchone()
+            cur.execute("SELECT COUNT(*) AS n FROM deposit_log WHERE user_id = %s", (uid,))
+            log_count = cur.fetchone()["n"]
+            cur.execute("SELECT status FROM gram_deposits WHERE id = %s", (intent_id,))
+            payment_status = cur.fetchone()["status"]
+    assert float(user["total_deposited"]) == pytest.approx(100.0)
+    assert user["has_deposited"] is True
+    assert log_count == 1
+    assert payment_status == "done"
+
