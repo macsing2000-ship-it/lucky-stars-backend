@@ -785,11 +785,23 @@ async def handle_user_gift_action(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
-    action, gid = callback.data.split(":")
-    gid = int(gid)
-    admin_mention = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
 
+    # Принимаем только известные действия и корректный ID заявки.
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or parts[0] not in ("ugift_done", "ugift_cancel") or not parts[1].isdigit():
+        await callback.answer("Некорректная команда", show_alert=True)
+        return
+
+    action, gid_raw = parts
+    gid = int(gid_raw)
+    if gid <= 0:
+        await callback.answer("Некорректный ID подарка", show_alert=True)
+        return
+
+    admin_mention = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
     to_status = "delivered" if action == "ugift_done" else "owned"
+
+    # Условный UPDATE в БД не позволяет обработать одну заявку дважды.
     gift = database.take_gift(gid, "requested", to_status)
     if not gift:
         await callback.answer("Заявка уже обработана", show_alert=True)
@@ -797,21 +809,21 @@ async def handle_user_gift_action(callback: CallbackQuery):
 
     if action == "ugift_done":
         await callback.message.edit_text(
-            f"{callback.message.html_text}\n\n✅ <b>ВЫДАНО ВРУЧНУЮ</b>\n👤 Отметил админ: {admin_mention}",
+            f"{callback.message.html_text}\\n\\n✅ <b>ВЫДАНО ВРУЧНУЮ</b>\\n👤 Отметил админ: {admin_mention}",
             parse_mode="HTML", reply_markup=None)
-        text = f"🎉 <b>Ваш подарок отправлен!</b>\n\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт."
+        text = f"🎉 <b>Ваш подарок отправлен!</b>\\n\\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт."
         await callback.answer("Отмечено как выданное")
     else:
         await callback.message.edit_text(
-            f"{callback.message.html_text}\n\n❌ <b>ОТКЛОНЕНО (подарок возвращён в инвентарь)</b>\n👤 Отклонил админ: {admin_mention}",
+            f"{callback.message.html_text}\\n\\n❌ <b>ОТКЛОНЕНО (подарок возвращён в инвентарь)</b>\\n👤 Отклонил админ: {admin_mention}",
             parse_mode="HTML", reply_markup=None)
-        text = f"⚠️ <b>Вывод подарка «{h(gift['gift_name'])}» отклонён.</b>\nПодарок снова в вашем инвентаре."
+        text = f"⚠️ <b>Вывод подарка «{h(gift['gift_name'])}» отклонён.</b>\\nПодарок снова в вашем инвентаре."
         await callback.answer("Подарок возвращён игроку")
     if bot:
         try:
             await bot.send_message(gift["user_id"], text, parse_mode="HTML")
         except Exception:
-            pass
+            logger.exception("Не удалось уведомить пользователя об обработке заявки на подарок #%s", gid)
 
 
 # ----------------- ОБРАБОТКА ВЫПЛАТЫ ВЫИГРЫШЕЙ -----------------
