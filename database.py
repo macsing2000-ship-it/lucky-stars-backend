@@ -1782,10 +1782,16 @@ def completed_task_ids(user_id: int):
             return {r["task_id"] for r in cursor.fetchall()}
 
 def task_start(user_id: int, task_id: str):
+    """Start/restart the visit timer; old timestamps must never be reusable."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("INSERT INTO task_starts (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (user_id, task_id))
-            conn.commit()
+            cursor.execute(
+                """INSERT INTO task_starts (user_id, task_id, started_at)
+                   VALUES (%s, %s, NOW())
+                   ON CONFLICT (user_id, task_id) DO UPDATE SET started_at = NOW()""",
+                (user_id, task_id),
+            )
+        conn.commit()
 
 def task_started_ago(user_id: int, task_id: str):
     """Сколько секунд назад игрок нажал на ссылку задания (None — не нажимал)."""
@@ -1796,17 +1802,48 @@ def task_started_ago(user_id: int, task_id: str):
             return float(row["s"]) if row else None
 
 def task_complete(user_id: int, task_id: str, reward_rub: float):
-    """Атомарно: отмечает задание выполненным и начисляет рубли. Возвращает новый баланс или None, если уже выполнено."""
+    """Atomically mark a task complete and credit its RUB reward."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id", (user_id, task_id))
+            cursor.execute(
+                "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id",
+                (user_id, task_id),
+            )
             if cursor.fetchone() is None:
                 conn.rollback()
                 return None
-            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (reward_rub, user_id))
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance",
+                (reward_rub, user_id),
+            )
             row = cursor.fetchone()
+            if row is None:
+                conn.rollback()
+                return None
             conn.commit()
-            return float(row["balance"]) if row else None
+            return float(row["balance"])
+
+
+def task_complete_tickets(user_id: int, task_id: str, ticket_count: int = 1):
+    """Atomically mark a task complete and credit its ticket reward exactly once."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id",
+                (user_id, task_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return False
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING user_id",
+                (ticket_count, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return False
+            conn.commit()
+            return True
 
 # ---------------- Игры ----------------
 from psycopg2.extras import Json
