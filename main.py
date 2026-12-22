@@ -3066,11 +3066,12 @@ async def process_gram_incoming():
             except Exception:
                 pass
         rub = round(tx["value"] / 1e9 * rate, 2)
-        uid = database.gram_credit(p["id"], tx["hash"], tx["value"], rub)
+        credit = database.gram_credit(p["id"], tx["hash"], tx["value"], rub)
         by_comment.pop(p["comment"], None)
-        if not uid:
+        if not credit:
             continue
-        bonus, was_first = database.process_deposit_bonus(uid, rub)
+        uid = credit["user_id"]
+        bonus, was_first = credit["bonus"], credit["was_first"]
         logger.info(f"Gram: пользователь {uid} +{rub} ₽ (tx {tx['hash'][:10]}), бонус {bonus}")
         if bot:
             bonus_msg = f"\n🎁 <b>+{bonus:.2f} ₽</b> бонуса за {'первое пополнение' if was_first else 'пополнение'}!" if bonus > 0 else ""
