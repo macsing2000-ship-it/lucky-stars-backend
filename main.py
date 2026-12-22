@@ -1328,10 +1328,15 @@ async def admin_pending_input(message: types.Message):
                 await message.answer(f"🎟 Выдано {count} билетов пользователю {h(target['username'])}.", parse_mode="HTML")
             else:
                 amount = float(parts[1].replace(',', '.'))
-                if amount < 0: raise ValueError("Сумма не может быть отрицательной")
-                if action == "give": database.update_user_balance(target['user_id'], amount)
-                elif action == "take": database.update_user_balance(target['user_id'], -amount)
-                else: database.set_user_balance(target['user_id'], amount)
+                if not math.isfinite(amount) or amount < 0:
+                    raise ValueError("Сумма должна быть конечным неотрицательным числом")
+                if action == "give":
+                    database.update_user_balance(target['user_id'], amount)
+                elif action == "take":
+                    if database.try_spend_balance(target['user_id'], amount) is None:
+                        raise ValueError("Недостаточно средств на балансе")
+                else:
+                    database.set_user_balance(target['user_id'], amount)
                 updated = resolve_target_user(admin_id, message.from_user.username, str(target['user_id']))
                 await message.answer(f"✅ Баланс {h(target['username'])}: <b>{updated['balance']:.2f} ₽</b>.", parse_mode="HTML")
         elif action == "promo_add":
@@ -1528,6 +1533,9 @@ async def give_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Сумма должна быть конечным неотрицательным числом.")
+        return
     database.update_user_balance(target["user_id"], amount)
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
 
@@ -1558,7 +1566,12 @@ async def take_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
-    database.update_user_balance(target["user_id"], -amount)
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Сумма должна быть конечным неотрицательным числом.")
+        return
+    if database.try_spend_balance(target["user_id"], amount) is None:
+        await message.answer("❌ Недостаточно средств на балансе.")
+        return
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
 
     await message.answer(
@@ -1588,6 +1601,9 @@ async def set_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Баланс должен быть конечным неотрицательным числом.")
+        return
     database.set_user_balance(target["user_id"], amount)
     await message.answer(
         f"✅ Баланс {target['username']} установлен на <b>{amount:.2f} ₽</b>.",
@@ -1615,6 +1631,9 @@ async def tickets_handler(message: types.Message):
         await message.answer("❌ Количество должно быть числом.", parse_mode="HTML")
         return
 
+    if count <= 0:
+        await message.answer("❌ Количество билетов должно быть больше нуля.")
+        return
     database.add_user_tickets(target["user_id"], count)
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
     await message.answer(
