@@ -538,3 +538,26 @@ def test_money_columns_use_fixed_precision_numeric_types():
         assert row["data_type"] == "numeric"
         assert row["numeric_scale"] == 2
 
+def test_orphaned_staked_gift_recovery_only_returns_gifts_without_active_sessions():
+    uid = _user_id()
+    _create_user(uid)
+    orphan_id = _create_owned_gift(uid)
+    active_id = _create_owned_gift(uid)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE user_gifts SET status = 'staked' WHERE id IN (%s, %s)", (orphan_id, active_id))
+            cur.execute(
+                "INSERT INTO game_sessions (user_id, game, bet, demo, state) VALUES (%s, 'crash', 85, FALSE, %s)",
+                (uid, Json({"gift_id": active_id})),
+            )
+        conn.commit()
+
+    recovered = database.recover_orphaned_staked_gifts()
+    assert recovered >= 1
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, status FROM user_gifts WHERE id IN (%s, %s)", (orphan_id, active_id))
+            statuses = {row["id"]: row["status"] for row in cur.fetchall()}
+    assert statuses[orphan_id] == "owned"
+    assert statuses[active_id] == "staked"
+
