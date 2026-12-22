@@ -459,3 +459,55 @@ def test_payout_completion_only_accepts_processing_and_known_statuses():
     with pytest.raises(ValueError):
         database.complete_payout_request(payout_id, "pending")
 
+def _create_owned_gift(uid, value=100.0):
+    return database.create_user_gift(uid, "Тестовый подарок", "🎁", value, source="paid")
+
+
+def test_game_start_with_gift_is_atomic_and_rejects_duplicate_session():
+    uid = _user_id()
+    _create_user(uid)
+    gift_id = _create_owned_gift(uid)
+
+    first, _ = database.game_start_with_gift(uid, "crash", gift_id, 85.0, {"round": 1})
+    second, _ = database.game_start_with_gift(uid, "crash", gift_id, 85.0, {"round": 1})
+
+    assert isinstance(first, int)
+    assert second == "exists"
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM user_gifts WHERE id = %s", (gift_id,))
+            assert cur.fetchone()["status"] == "staked"
+            cur.execute("SELECT COUNT(*) AS n FROM game_sessions WHERE user_id = %s AND game = 'crash' AND status = 'active'", (uid,))
+            assert cur.fetchone()["n"] == 1
+
+
+def test_game_finish_transitions_staked_gift_atomically_on_loss_and_refund():
+    uid = _user_id()
+    _create_user(uid)
+    gift_id = _create_owned_gift(uid)
+    sid, _ = database.game_start_with_gift(uid, "crash", gift_id, 85.0, {"round": 1})
+    assert isinstance(sid, int)
+
+    done, _ = database.game_finish(sid, "lost", 0.0, {"round": 1, "gift_id": gift_id})
+    assert done is True
+    assert database.game_finish(sid, "refunded", 0.0, {"round": 1, "gift_id": gift_id}) == (False, None)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM user_gifts WHERE id = %s", (gift_id,))
+            assert cur.fetchone()["status"] == "wagered"
+
+
+def test_game_finish_refund_returns_staked_gift_once():
+    uid = _user_id()
+    _create_user(uid)
+    gift_id = _create_owned_gift(uid)
+    sid, _ = database.game_start_with_gift(uid, "crash", gift_id, 85.0, {"round": 1})
+
+    done, _ = database.game_finish(sid, "refunded", 0.0, {"round": 1, "gift_id": gift_id})
+    assert done is True
+    assert database.game_finish(sid, "refunded", 0.0, {"round": 1, "gift_id": gift_id}) == (False, None)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM user_gifts WHERE id = %s", (gift_id,))
+            assert cur.fetchone()["status"] == "owned"
+
