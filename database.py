@@ -1818,13 +1818,17 @@ def gram_pending():
             return [dict(r) for r in cursor.fetchall()]
 
 def gram_credit(intent_id: int, tx_hash: str, received_nano: int, credited_rub: float):
-    """Атомарно: помечает платёж оплаченным (одна транзакция сети — одно зачисление) и начисляет баланс."""
+    """Атомарно фиксирует GRAM-платёж, баланс, депозитный журнал и бонус."""
+    if not tx_hash or received_nano <= 0 or credited_rub <= 0:
+        raise ValueError("Некорректные данные GRAM-платежа")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             try:
                 cursor.execute(
                     "UPDATE gram_deposits SET status = 'done', tx_hash = %s, received_nano = %s, credited_rub = %s "
-                    "WHERE id = %s AND status = 'pending' RETURNING user_id", (tx_hash, received_nano, credited_rub, intent_id))
+                    "WHERE id = %s AND status = 'pending' RETURNING user_id",
+                    (tx_hash, received_nano, credited_rub, intent_id),
+                )
             except Exception:
                 conn.rollback()
                 return None
@@ -1832,9 +1836,33 @@ def gram_credit(intent_id: int, tx_hash: str, received_nano: int, credited_rub: 
             if not row:
                 conn.rollback()
                 return None
-            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (credited_rub, row["user_id"]))
+            user_id = row["user_id"]
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING user_id",
+                (credited_rub, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "UPDATE users SET has_deposited = TRUE WHERE user_id = %s "
+                "AND COALESCE(has_deposited, FALSE) = FALSE RETURNING user_id",
+                (user_id,),
+            )
+            was_first = cursor.fetchone() is not None
+            cursor.execute(
+                "UPDATE users SET total_deposited = COALESCE(total_deposited, 0) + %s WHERE user_id = %s",
+                (credited_rub, user_id),
+            )
+            cursor.execute(
+                "INSERT INTO deposit_log (user_id, amount_rub) VALUES (%s, %s)",
+                (user_id, credited_rub),
+            )
+            bonus = deposit_bonus_amount(credited_rub, was_first)
+            if bonus > 0:
+                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (bonus, user_id))
             conn.commit()
-            return row["user_id"]
+            return {"user_id": user_id, "bonus": bonus, "was_first": was_first}
 
 
 # ---------------- Задания ----------------
