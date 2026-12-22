@@ -687,6 +687,54 @@ def claim_request(table: str, req_id: int) -> bool:
             conn.commit()
             return ok
 
+
+
+def cancel_payout_atomic(req_id: int):
+    """Атомарно отменяет processing-заявку и возвращает её стоимость пользователю ровно один раз."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE payout_requests
+                SET status = 'cancelled_refunded'
+                WHERE id = %s AND status = 'processing'
+                RETURNING user_id, cost
+                """,
+                (req_id,),
+            )
+            payout = cursor.fetchone()
+            if payout is None:
+                conn.rollback()
+                return None
+
+            user_id = payout["user_id"]
+            cost = payout["cost"]
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING user_id",
+                (cost, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+
+            conn.commit()
+            return {"user_id": user_id, "cost": cost}
+
+
+def complete_payout_request(req_id: int, status: str) -> bool:
+    """Разрешает только известные финальные статусы и переход processing -> completed."""
+    if status not in {"completed_sf", "completed_manual"}:
+        raise ValueError("bad payout status")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE payout_requests SET status = %s WHERE id = %s AND status = 'processing' RETURNING id",
+                (status, req_id),
+            )
+            completed = cursor.fetchone() is not None
+            conn.commit()
+            return completed
+
 def release_request(table: str, req_id: int):
     """Возвращает заявку из processing в pending (например, если выплата не прошла)."""
     if table not in _CLAIMABLE_TABLES:
