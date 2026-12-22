@@ -836,27 +836,48 @@ def save_referral_profile_check(user_id: int, has_photo: bool, gift_count: int, 
 
 
 def review_referral(user_id: int, approve: bool = True):
-    """Однократно начисляет пригласившему билет после подтверждения профиля."""
+    """Однократно фиксирует решение по рефералу; билет начисляется атомарно с одобрением."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT referrer_id, ref_reward_status FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
             row = cursor.fetchone()
             if not row or row["ref_reward_status"] != "pending" or not row["referrer_id"]:
                 return None
-            if approve:
+
+            if not approve:
                 cursor.execute("""
-                    UPDATE users SET ref_reward_status = 'approved', ref_reward_qualified = TRUE,
-                                     ref_rewarded_at = NOW()
+                    UPDATE users
+                    SET ref_reward_status = 'rejected', ref_reward_qualified = FALSE
                     WHERE user_id = %s AND ref_reward_status = 'pending'
+                    RETURNING user_id
                 """, (user_id,))
-                cursor.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
-                               (REF_TICKETS, row["referrer_id"]))
-                ref_row = cursor.fetchone()
+                if cursor.fetchone() is None:
+                    conn.rollback()
+                    return None
                 conn.commit()
-                return {"approved": True, "referrer_id": row["referrer_id"],
-                        "tickets": int(ref_row["tickets"]) if ref_row else None}
+                return {"approved": False, "referrer_id": row["referrer_id"], "tickets": None}
+
+            cursor.execute("""
+                UPDATE users
+                SET ref_reward_status = 'approved', ref_reward_qualified = TRUE,
+                    ref_rewarded_at = NOW()
+                WHERE user_id = %s AND ref_reward_status = 'pending'
+                RETURNING user_id
+            """, (user_id,))
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
+                (REF_TICKETS, row["referrer_id"]),
+            )
+            ref_row = cursor.fetchone()
+            if ref_row is None:
+                conn.rollback()
+                return None
             conn.commit()
-            return {"approved": False, "referrer_id": row["referrer_id"], "tickets": None}
+            return {"approved": True, "referrer_id": row["referrer_id"],
+                    "tickets": int(ref_row["tickets"])}
 
 
 def get_referral_details(referrer_id: int, limit: int = 100) -> list:
