@@ -362,3 +362,43 @@ def test_shop_cancel_returns_tickets_once_atomically():
             cur.execute("SELECT status FROM shop_orders WHERE id = %s", (order_id,))
             assert cur.fetchone()["status"] == "cancelled"
 
+
+
+
+def test_task_start_restarts_visit_timer():
+    uid = _user_id()
+    _create_user(uid)
+    database.task_start(uid, "join_bot")
+    time.sleep(0.05)
+    database.task_start(uid, "join_bot")
+    ago = database.task_started_ago(uid, "join_bot")
+    assert ago is not None
+    assert ago < 2
+
+
+def test_task_ticket_reward_is_atomic_and_idempotent():
+    uid = _user_id()
+    _create_user(uid)
+    assert database.task_complete_tickets(uid, "sub_channel", 1) is True
+    assert database.task_complete_tickets(uid, "sub_channel", 1) is False
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets FROM users WHERE user_id = %s", (uid,))
+            assert cur.fetchone()["tickets"] == 1
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM completed_tasks WHERE user_id = %s AND task_id = 'sub_channel'",
+                (uid,),
+            )
+            assert cur.fetchone()["n"] == 1
+
+
+def test_task_completion_rolls_back_when_user_is_missing():
+    uid = _user_id()
+    assert database.task_complete(uid, "missing_user_task", 10) is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM completed_tasks WHERE user_id = %s AND task_id = 'missing_user_task'",
+                (uid,),
+            )
+            assert cur.fetchone()["n"] == 0
