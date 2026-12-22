@@ -134,43 +134,27 @@ def init_db():
             """)
             # Денежные суммы должны храниться в decimal, а не в binary floating point.
             # Для существующих таблиц выполняем округление до копеек только если колонка ещё REAL.
-            cursor.execute("""
-                DO $
-                BEGIN
-                    IF EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = current_schema() AND table_name = 'users'
-                          AND column_name = 'balance' AND data_type = 'real'
-                    ) THEN
-                        ALTER TABLE users ALTER COLUMN balance TYPE NUMERIC(14, 2)
-                        USING ROUND(balance::numeric, 2);
-                    END IF;
-                    IF EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = current_schema() AND table_name = 'users'
-                          AND column_name = 'ref_earned' AND data_type = 'real'
-                    ) THEN
-                        ALTER TABLE users ALTER COLUMN ref_earned TYPE NUMERIC(14, 2)
-                        USING ROUND(ref_earned::numeric, 2);
-                    END IF;
-                    IF EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = current_schema() AND table_name = 'games'
-                          AND column_name = 'cost' AND data_type = 'real'
-                    ) THEN
-                        ALTER TABLE games ALTER COLUMN cost TYPE NUMERIC(12, 2)
-                        USING ROUND(cost::numeric, 2);
-                    END IF;
-                    IF EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = current_schema() AND table_name = 'promo_codes'
-                          AND column_name = 'rub' AND data_type = 'real'
-                    ) THEN
-                        ALTER TABLE promo_codes ALTER COLUMN rub TYPE NUMERIC(12, 2)
-                        USING ROUND(rub::numeric, 2);
-                    END IF;
-                END $;
-            """)
+            # Денежные суммы должны храниться в decimal, а не в binary floating point.
+            # Для старой схемы переводим REAL в NUMERIC с округлением до копеек.
+            for table_name, column_name, numeric_type in (
+                ("users", "balance", "NUMERIC(14, 2)"),
+                ("users", "ref_earned", "NUMERIC(14, 2)"),
+                ("games", "cost", "NUMERIC(12, 2)"),
+                ("promo_codes", "rub", "NUMERIC(12, 2)"),
+            ):
+                cursor.execute(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s AND column_name = %s",
+                    (table_name, column_name),
+                )
+                column_info = cursor.fetchone()
+                if column_info and column_info["data_type"] == "real":
+                    # Имена берутся только из приведённого выше внутреннего списка.
+                    cursor.execute(
+                        f"ALTER TABLE {table_name} ALTER COLUMN {column_name} TYPE {numeric_type} "
+                        f"USING ROUND({column_name}::numeric, 2)"
+                    )
+
             # Пополнения через Gram (TON Connect): намерение -> зачисление по найденной транзакции
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS gram_deposits (
