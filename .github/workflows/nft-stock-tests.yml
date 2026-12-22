@@ -2,7 +2,7 @@ name: NFT stock integration tests
 
 on:
   push:
-    branches: [feature/nft-stock-ledger, feature/nft-on-demand-procurement]
+    branches: [feature/nft-stock-ledger, feature/nft-on-demand-procurement, audit/security-hardening-2026-12-21]
   pull_request:
     branches: [main]
 
@@ -37,9 +37,13 @@ jobs:
           pip install -r requirements.txt pytest
       - name: Compile application modules
         run: python -m py_compile main.py database.py nft_mtproto.py
+      - name: Audit Python dependencies
+        run: |
+          python -m pip install pip-audit
+          pip-audit -r requirements.txt
       - name: Verify Telethon collectible gift update types
         run: python -c "from telethon import events, types; assert hasattr(events, 'Raw'); assert hasattr(types, 'MessageService'); assert hasattr(types, 'MessageActionStarGiftUnique'); print('MTProto collectible gift types OK')"
       - name: Import application against CI PostgreSQL
         run: python -c "import main; print('FastAPI startup import OK')"
       - name: Run PostgreSQL stock tests
-        run: pytest -q tests/test_nft_stock.py
+        run: pytest -q tests

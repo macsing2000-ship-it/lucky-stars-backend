@@ -414,7 +414,9 @@ REMINDER_HOUR_MSK = int(os.getenv("REMINDER_HOUR_MSK", "18"))
 CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 
 # Проверка подписи Telegram initData. Для локальных тестов можно временно выставить ALLOW_UNSIGNED_API=1
-ALLOW_UNSIGNED = os.getenv("ALLOW_UNSIGNED_API", "").strip() == "1"
+APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
+ALLOW_UNSIGNED = os.getenv("ALLOW_UNSIGNED_API", "").strip() == "1" and APP_ENV in ("local", "development", "test")
+INIT_DATA_MAX_AGE_SEC = max(60, min(int(os.getenv("INIT_DATA_MAX_AGE_SEC", "86400")), 172800))
 
 # Секрет вебхука: Telegram присылает его в заголовке X-Telegram-Bot-Api-Secret-Token.
 # Без него кто угодно мог слать на /webhook поддельные апдейты (фейковые оплаты, команды от имени админа).
@@ -438,23 +440,33 @@ dp = Dispatcher()
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
-def verify_init_data(init_data: str, max_age: int = 172800):
-    """Проверяет подпись Telegram WebApp initData. Возвращает dict пользователя из Telegram или None."""
+def verify_init_data(init_data: str, max_age: int = None):
+    """Проверяет подпись Telegram WebApp initData и её временную границу."""
     if not init_data or not BOT_TOKEN:
         return None
     try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        parsed = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        if len({key for key, _ in parsed}) != len(parsed):
+            return None
+        pairs = dict(parsed)
         received_hash = pairs.pop("hash", None)
-        if not received_hash:
+        if not received_hash or not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
             return None
         data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc, received_hash):
             return None
-        if time.time() - int(pairs.get("auth_date", "0")) > max_age:
+        auth_date_raw = pairs.get("auth_date")
+        if not auth_date_raw or not auth_date_raw.isdigit():
+            return None
+        auth_date, now = int(auth_date_raw), int(time.time())
+        age_limit = INIT_DATA_MAX_AGE_SEC if max_age is None else max_age
+        if auth_date > now + 60 or now - auth_date > age_limit:
             return None
         user = json.loads(pairs.get("user", "{}"))
+        if not isinstance(user, dict) or not user.get("id"):
+            return None
         user["id"] = int(user["id"])
         return user
     except Exception:
@@ -671,27 +683,36 @@ async def handle_shop_action(callback: CallbackQuery):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
 
-    parts = callback.data.split(":")
-    action = parts[0]
-    order_id = int(parts[1])
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or parts[0] not in ("shop_confirm", "shop_cancel") or not parts[1].isdigit():
+        await callback.answer("Некорректная команда", show_alert=True)
+        return
+    action, order_id_raw = parts
+    order_id = int(order_id_raw)
+    if order_id <= 0:
+        await callback.answer("Некорректный ID заказа", show_alert=True)
+        return
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, user_id, username, gift_name, ticket_cost, status FROM shop_orders WHERE id = %s", (order_id,))
+            cur.execute(
+                "SELECT id, user_id, username, gift_name, ticket_cost, status "
+                "FROM shop_orders WHERE id = %s",
+                (order_id,),
+            )
             req = cur.fetchone()
 
     if not req:
         await callback.answer("Заказ не найден в базе!", show_alert=True)
         return
 
-    o_id = req[0] if isinstance(req, tuple) else req["id"]
-    u_id = req[1] if isinstance(req, tuple) else req["user_id"]
-    uname = req[2] if isinstance(req, tuple) else req["username"]
-    gift = req[3] if isinstance(req, tuple) else req["gift_name"]
-    cost = req[4] if isinstance(req, tuple) else req["ticket_cost"]
-    status = req[5] if isinstance(req, tuple) else req["status"]
-
-    if status != 'pending':
+    o_id = req["id"]
+    u_id = req["user_id"]
+    uname = req["username"] or ""
+    gift = req["gift_name"]
+    cost = int(req["ticket_cost"])
+    status = req["status"]
+    if status != "pending":
         await callback.answer(f"Этот заказ уже обработан (статус: {status})!", show_alert=True)
         return
     if not database.claim_request("shop_orders", o_id):
@@ -704,66 +725,68 @@ async def handle_shop_action(callback: CallbackQuery):
     if action == "shop_confirm":
         with database.get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE shop_orders SET status = 'completed' WHERE id = %s", (o_id,))
+                cur.execute(
+                    "UPDATE shop_orders SET status = 'completed' "
+                    "WHERE id = %s AND status = 'processing' RETURNING id",
+                    (o_id,),
+                )
+                updated = cur.fetchone()
+                if not updated:
+                    await callback.answer("Статус заказа уже изменён", show_alert=True)
+                    return
                 conn.commit()
 
         new_text = (
-            f"{callback.message.html_text}\n\n"
-            f"✅ <b>ВЫДАНО ВРУЧНУЮ</b>\n"
+            f"{callback.message.html_text}\\n\\n"
+            f"✅ <b>ВЫДАНО ВРУЧНУЮ</b>\\n"
             f"👤 Отметил админ: {admin_mention}"
         )
         await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
-
-        # Отправляем уведомление пользователю
         if bot:
             try:
                 await bot.send_message(
                     u_id,
-                    f"🎉 <b>Ваш подарок успешно отправлен!</b>\n\n"
-                    f"🎁 Товар: <b>{gift}</b>\n"
+                    f"🎉 <b>Ваш подарок успешно отправлен!</b>\\n\\n"
+                    f"🎁 Товар: <b>{h(gift)}</b>\\n"
                     f"Администратор отправил подарок на ваш аккаунт!",
-                    parse_mode="HTML"
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass
-
-        # Публикуем в канал выплат
         await post_to_payout_channel(
-            f"🎁 <b>ВЫДАЧА ПОДАРКА ИЗ МАГАЗИНА</b>\n\n"
-            f"👤 Игрок: @{h(clean_uname)}\n"
-            f"🛍 Товар: <b>{gift}</b>\n"
-            f"🎟 Обменено билетов: <b>{cost} шт.</b>\n"
+            f"🎁 <b>ВЫДАЧА ПОДАРКА ИЗ МАГАЗИНА</b>\\n\\n"
+            f"👤 Игрок: @{h(clean_uname)}\\n"
+            f"🛍 Товар: <b>{h(gift)}</b>\\n"
+            f"🎟 Обменено билетов: <b>{cost} шт.</b>\\n"
             f"Статус: ✅ Выдано"
         )
         await callback.answer("Подарок отмечен как выданный!")
+        return
 
-    elif action == "shop_cancel":
-        # Возвращаем билеты
-        database.add_user_tickets(u_id, cost)
-        with database.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE shop_orders SET status = 'cancelled' WHERE id = %s", (o_id,))
-                conn.commit()
+    # Отмена заказа и возврат билетов выполняются в одной транзакции БД.
+    refunded = database.cancel_shop_order_atomic(o_id)
+    if not refunded:
+        await callback.answer("Не удалось отменить заказ: статус уже изменён", show_alert=True)
+        return
 
-        new_text = (
-            f"{callback.message.html_text}\n\n"
-            f"❌ <b>ОТКЛОНЕНО С ВОЗВРАТОМ</b>\n"
-            f"👤 Отклонил админ: {admin_mention}\n"
-            f"🎟 Возвращено билетов: <b>{cost} шт.</b>"
-        )
-        await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
-
-        if bot:
-            try:
-                await bot.send_message(
-                    u_id,
-                    f"⚠️ <b>Заказ подарка \"{gift}\" отменён.</b>\n\n"
-                    f"🎟 Вам возвращено: <b>+{cost} билетов</b>.",
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-        await callback.answer("Заказ отменён, билеты возвращены игроку!")
+    new_text = (
+        f"{callback.message.html_text}\\n\\n"
+        f"❌ <b>ОТКЛОНЕНО С ВОЗВРАТОМ</b>\\n"
+        f"👤 Отклонил админ: {admin_mention}\\n"
+        f"🎟 Возвращено билетов: <b>{refunded['ticket_cost']} шт.</b>"
+    )
+    await callback.message.edit_text(new_text, parse_mode="HTML", reply_markup=None)
+    if bot:
+        try:
+            await bot.send_message(
+                refunded["user_id"],
+                f"⚠️ <b>Заказ подарка \"{h(gift)}\" отменён.</b>\\n\\n"
+                f"🎟 Вам возвращено: <b>+{refunded['ticket_cost']} билетов</b>.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    await callback.answer("Заказ отменён, билеты возвращены игроку!")
 
 
 # ----------------- ВЫДАЧА ПОДАРКОВ ИЗ ИНВЕНТАРЯ (ЕЖЕДНЕВНЫЙ КЕЙС) -----------------
@@ -773,11 +796,23 @@ async def handle_user_gift_action(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
-    action, gid = callback.data.split(":")
-    gid = int(gid)
-    admin_mention = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
 
+    # Принимаем только известные действия и корректный ID заявки.
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2 or parts[0] not in ("ugift_done", "ugift_cancel") or not parts[1].isdigit():
+        await callback.answer("Некорректная команда", show_alert=True)
+        return
+
+    action, gid_raw = parts
+    gid = int(gid_raw)
+    if gid <= 0:
+        await callback.answer("Некорректный ID подарка", show_alert=True)
+        return
+
+    admin_mention = f"@{callback.from_user.username}" if callback.from_user.username else callback.from_user.first_name
     to_status = "delivered" if action == "ugift_done" else "owned"
+
+    # Условный UPDATE в БД не позволяет обработать одну заявку дважды.
     gift = database.take_gift(gid, "requested", to_status)
     if not gift:
         await callback.answer("Заявка уже обработана", show_alert=True)
@@ -785,21 +820,21 @@ async def handle_user_gift_action(callback: CallbackQuery):
 
     if action == "ugift_done":
         await callback.message.edit_text(
-            f"{callback.message.html_text}\n\n✅ <b>ВЫДАНО ВРУЧНУЮ</b>\n👤 Отметил админ: {admin_mention}",
+            f"{callback.message.html_text}\\n\\n✅ <b>ВЫДАНО ВРУЧНУЮ</b>\\n👤 Отметил админ: {admin_mention}",
             parse_mode="HTML", reply_markup=None)
-        text = f"🎉 <b>Ваш подарок отправлен!</b>\n\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт."
+        text = f"🎉 <b>Ваш подарок отправлен!</b>\\n\\n🎁 {h(gift['gift_name'])} {gift['icon']} выдан на ваш аккаунт."
         await callback.answer("Отмечено как выданное")
     else:
         await callback.message.edit_text(
-            f"{callback.message.html_text}\n\n❌ <b>ОТКЛОНЕНО (подарок возвращён в инвентарь)</b>\n👤 Отклонил админ: {admin_mention}",
+            f"{callback.message.html_text}\\n\\n❌ <b>ОТКЛОНЕНО (подарок возвращён в инвентарь)</b>\\n👤 Отклонил админ: {admin_mention}",
             parse_mode="HTML", reply_markup=None)
-        text = f"⚠️ <b>Вывод подарка «{h(gift['gift_name'])}» отклонён.</b>\nПодарок снова в вашем инвентаре."
+        text = f"⚠️ <b>Вывод подарка «{h(gift['gift_name'])}» отклонён.</b>\\nПодарок снова в вашем инвентаре."
         await callback.answer("Подарок возвращён игроку")
     if bot:
         try:
             await bot.send_message(gift["user_id"], text, parse_mode="HTML")
         except Exception:
-            pass
+            logger.exception("Не удалось уведомить пользователя об обработке заявки на подарок #%s", gid)
 
 
 # ----------------- ОБРАБОТКА ВЫПЛАТЫ ВЫИГРЫШЕЙ -----------------
@@ -810,9 +845,12 @@ async def handle_payout_action(callback: CallbackQuery):
         await callback.answer("У вас нет прав администратора!", show_alert=True)
         return
 
-    parts = callback.data.split(":")
-    action = parts[0]
-    req_id = int(parts[1])
+    match = re.fullmatch(r"(payout_sf|payout_manual|payout_cancel):([1-9][0-9]{0,17})", callback.data or "")
+    if not match:
+        await callback.answer("Некорректная команда выплаты.", show_alert=True)
+        return
+    action = match.group(1)
+    req_id = int(match.group(2))
 
     with database.get_connection() as conn:
         with conn.cursor() as cur:
@@ -850,8 +888,19 @@ async def handle_payout_action(callback: CallbackQuery):
         if success:
             with database.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE payout_requests SET status = 'completed_sf' WHERE id = %s", (p_id,))
+                    cur.execute(
+                        "UPDATE payout_requests SET status = 'completed_sf' WHERE id = %s AND status = 'processing' RETURNING id",
+                        (p_id,)
+                    )
+                    completed = cur.fetchone() is not None
                     conn.commit()
+            if not completed:
+                logger.critical("StarsFlow payment may have been sent but payout #%s was not in processing state", p_id)
+                await callback.message.reply(
+                    f"⚠️ StarsFlow сообщил об отправке по заявке #{p_id}, но статус не удалось подтвердить. "
+                    "Не повторяйте выплату; требуется ручная сверка."
+                )
+                return
 
             new_text = (
                 f"{callback.message.html_text}\n\n"
@@ -897,8 +946,15 @@ async def handle_payout_action(callback: CallbackQuery):
     elif action == "payout_manual":
         with database.get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE payout_requests SET status = 'completed_manual' WHERE id = %s", (p_id,))
+                cur.execute(
+                    "UPDATE payout_requests SET status = 'completed_manual' WHERE id = %s AND status = 'processing' RETURNING id",
+                    (p_id,)
+                )
+                completed = cur.fetchone() is not None
                 conn.commit()
+        if not completed:
+            await callback.answer("Не удалось подтвердить статус заявки. Проверьте её вручную.", show_alert=True)
+            return
 
         new_text = (
             f"{callback.message.html_text}\n\n"
@@ -928,11 +984,11 @@ async def handle_payout_action(callback: CallbackQuery):
         await callback.answer("Заявка отмечена выполненной!")
 
     elif action == "payout_cancel":
-        database.update_user_balance(u_id, float(cost))
-        with database.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE payout_requests SET status = 'cancelled_refunded' WHERE id = %s", (p_id,))
-                conn.commit()
+        refund = database.cancel_payout_atomic(p_id)
+        if refund is None:
+            await callback.answer("Не удалось отменить заявку или вернуть средства. Нужна ручная проверка.", show_alert=True)
+            return
+        cost = float(refund["cost"])
 
         new_text = (
             f"{callback.message.html_text}\n\n"
@@ -986,15 +1042,14 @@ async def start_handler(message: types.Message, command: CommandObject = None):
 
     user = database.get_or_create_user(user_id, uname, referrer_id)
 
-    # Билет пригласившему уже начислен внутри get_or_create_user (раньше тут начислялся второй раз).
-    # Уведомляем, только если реферал реально засчитан (пригласивший есть в базе).
+    # Пригласивший получает билет только после проверки активности и профиля реферала.
     if is_new and user.get("referrer_id") and bot:
         try:
             await bot.send_message(
                 user["referrer_id"],
                 f"🎉 <b>У вас новый реферал!</b>\n"
                 f"👤 Игрок: {h(uname if not message.from_user.username else '@' + uname)}\n"
-                f"🎟 Вам начислено <b>+{database.REF_TICKETS} 🎟</b>!",
+                f"⏳ Билет будет начислен после проверки активности друга.",
                 parse_mode="HTML"
             )
         except Exception:
@@ -1006,7 +1061,7 @@ async def start_handler(message: types.Message, command: CommandObject = None):
         f"💰 Твой баланс: <b>{user['balance']:.2f} ₽</b>\n"
         f"🎟 Билеты: <b>{user['tickets']} шт.</b>\n\n"
         f"👥 <b>Приглашай друзей:</b>\n"
-        f"Получай <b>{REF_PERCENT * 100:g}% от каждой их ставки</b> + <b>{database.REF_TICKETS} 🎟 за друга (сразу)!</b>\n\n"
+        f"Получай <b>{REF_PERCENT * 100:g}% от их ставок</b> + <b>{database.REF_TICKETS} 🎟 после проверки активности друга</b>.\n\n"
         + (f"🎁 <b>Приветственный бонус: {database.WELCOME_TICKETS + (database.REF_INVITEE_TICKETS if user.get('referrer_id') else 0)} 🎟</b> уже на твоём счету!\n\n" if is_new else "")
         + f"💳 Бонус к пополнению: <b>+{database.FIRST_DEPOSIT_BONUS_PCT * 100:g}%</b> на первое, затем <b>+{database.DEPOSIT_BONUS_PCT * 100:g}%</b> на каждое\n\n"
         f"👇 Нажми на кнопку ниже, чтобы открыть приложение:"
@@ -1273,10 +1328,15 @@ async def admin_pending_input(message: types.Message):
                 await message.answer(f"🎟 Выдано {count} билетов пользователю {h(target['username'])}.", parse_mode="HTML")
             else:
                 amount = float(parts[1].replace(',', '.'))
-                if amount < 0: raise ValueError("Сумма не может быть отрицательной")
-                if action == "give": database.update_user_balance(target['user_id'], amount)
-                elif action == "take": database.update_user_balance(target['user_id'], -amount)
-                else: database.set_user_balance(target['user_id'], amount)
+                if not math.isfinite(amount) or amount < 0:
+                    raise ValueError("Сумма должна быть конечным неотрицательным числом")
+                if action == "give":
+                    database.update_user_balance(target['user_id'], amount)
+                elif action == "take":
+                    if database.try_spend_balance(target['user_id'], amount) is None:
+                        raise ValueError("Недостаточно средств на балансе")
+                else:
+                    database.set_user_balance(target['user_id'], amount)
                 updated = resolve_target_user(admin_id, message.from_user.username, str(target['user_id']))
                 await message.answer(f"✅ Баланс {h(target['username'])}: <b>{updated['balance']:.2f} ₽</b>.", parse_mode="HTML")
         elif action == "promo_add":
@@ -1473,6 +1533,9 @@ async def give_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Сумма должна быть конечным неотрицательным числом.")
+        return
     database.update_user_balance(target["user_id"], amount)
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
 
@@ -1503,7 +1566,12 @@ async def take_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
-    database.update_user_balance(target["user_id"], -amount)
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Сумма должна быть конечным неотрицательным числом.")
+        return
+    if database.try_spend_balance(target["user_id"], amount) is None:
+        await message.answer("❌ Недостаточно средств на балансе.")
+        return
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
 
     await message.answer(
@@ -1533,6 +1601,9 @@ async def set_balance_handler(message: types.Message):
         await message.answer("❌ Неверная сумма.", parse_mode="HTML")
         return
 
+    if not math.isfinite(amount) or amount < 0:
+        await message.answer("❌ Баланс должен быть конечным неотрицательным числом.")
+        return
     database.set_user_balance(target["user_id"], amount)
     await message.answer(
         f"✅ Баланс {target['username']} установлен на <b>{amount:.2f} ₽</b>.",
@@ -1560,6 +1631,9 @@ async def tickets_handler(message: types.Message):
         await message.answer("❌ Количество должно быть числом.", parse_mode="HTML")
         return
 
+    if count <= 0:
+        await message.answer("❌ Количество билетов должно быть больше нуля.")
+        return
     database.add_user_tickets(target["user_id"], count)
     new_data = resolve_target_user(message.from_user.id, message.from_user.username, str(target["user_id"]))
     await message.answer(
@@ -1572,7 +1646,14 @@ async def tickets_handler(message: types.Message):
 
 @dp.pre_checkout_query()
 async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
-    ok = pre_checkout_query.currency == "XTR" and (pre_checkout_query.invoice_payload or "").startswith("stars_")
+    payload = pre_checkout_query.invoice_payload or ""
+    match = re.fullmatch(r"stars_([1-9][0-9]{0,5})", payload)
+    ok = (
+        pre_checkout_query.currency == "XTR"
+        and match is not None
+        and int(match.group(1)) == int(pre_checkout_query.total_amount)
+        and (not STARS_INVOICE_MAX or int(match.group(1)) <= STARS_INVOICE_MAX)
+    )
     if ok:
         await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
     else:
@@ -1585,24 +1666,36 @@ async def successful_payment(message: types.Message):
 
     stars_amount = payment.total_amount  # фактически оплаченная сумма из Telegram
 
-    # Идемпотентность: один и тот же платёж не зачисляем дважды
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
-                "ON CONFLICT DO NOTHING RETURNING charge_id",
-                (payment.telegram_payment_charge_id, user_id, stars_amount)
-            )
-            is_new_payment = cur.fetchone() is not None
-            conn.commit()
-    if not is_new_payment:
-        logger.warning(f"Повторный апдейт оплаты {payment.telegram_payment_charge_id} — пропущен")
+    # Повторно проверяем данные уже подтверждённого платежа перед зачислением.
+    payload = payment.invoice_payload or ""
+    payload_match = re.fullmatch(r"stars_([1-9][0-9]{0,5})", payload)
+    charge_id = (payment.telegram_payment_charge_id or "").strip()
+    payment_valid = (
+        payment.currency == "XTR"
+        and payload_match is not None
+        and int(payload_match.group(1)) == int(stars_amount)
+        and (not STARS_INVOICE_MAX or int(stars_amount) <= STARS_INVOICE_MAX)
+        and bool(charge_id)
+        and int(stars_amount) > 0
+    )
+    if not payment_valid:
+        logger.error(
+            "Отклонено некорректное successful_payment: user_id=%s, currency=%s, amount=%s",
+            user_id, payment.currency, stars_amount
+        )
+        await notify_admins(
+            f"⚠️ <b>Некорректное уведомление об оплате Stars</b>\n"
+            f"Пользователь ID: <code>{user_id}</code>. Зачисление не выполнено."
+        )
         return
 
+    # Платёж, баланс и бонус пополнения фиксируются одной транзакцией.
     rub_added = stars_amount * STARS_DEPOSIT_RATE
-    database.update_user_balance(user_id, rub_added)
-    
-    bonus, was_first = database.process_deposit_bonus(user_id, rub_added)
+    credit = database.credit_stars_payment(user_id, charge_id, stars_amount, rub_added)
+    if not credit["credited"]:
+        logger.warning(f"Повторный апдейт оплаты {payment.telegram_payment_charge_id} — пропущен")
+        return
+    bonus, was_first = credit["bonus"], credit["was_first"]
     bonus_msg = f"\n🎁 <b>+{bonus:.2f} ₽</b> бонуса за {'первое пополнение' if was_first else 'пополнение'}!" if bonus > 0 else ""
 
     await message.answer(
@@ -1942,6 +2035,9 @@ async def lifespan(app: FastAPI):
     try:
         for s in database.active_sessions("crash"):      # раунды живут в памяти: после перезапуска ставки возвращаем
             _crash_refund(s)
+        recovered = database.recover_orphaned_staked_gifts()
+        if recovered:
+            logger.warning("Crash recovery: returned %s orphaned staked gifts", recovered)
     except Exception as e:
         logger.warning(f"Возврат ставок краша: {e}")
     crash_task = asyncio.create_task(crash_round_loop())
@@ -1961,10 +2057,10 @@ app = FastAPI(title="Lucky Stars API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["https://lucky-stars-backend.onrender.com"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Telegram-Init-Data"],
 )
 
 @app.middleware("http")
@@ -2025,8 +2121,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     try:
         update = types.Update.model_validate(await request.json(), context={"bot": bot})
         await dp.feed_update(bot, update)
-    except Exception as e:
-        logger.error(f"Ошибка апдейта Telegram: {e}")
+    except Exception:
+        logger.exception("Ошибка обработки обновления Telegram webhook")
+        raise HTTPException(status_code=500, detail="update processing failed")
     return {"ok": True}
 
 
@@ -2083,9 +2180,10 @@ async def get_user(user_id: int, username: str = "", x_telegram_init_data: str =
                 except Exception as gift_error:
                     logger.warning(f"Проверка подарков реферала {user_id}: {gift_error}")
                 is_premium = bool(tg_u.get("is_premium")) if tg_u and "is_premium" in tg_u else bool(user_data.get("is_premium"))
-                if profile_check_ok or is_premium:
+                # Premium сохраняем как справочную характеристику, но он не является критерием реферальной квалификации.
+                if profile_check_ok:
                     await asyncio.to_thread(database.save_referral_profile_check, user_id, has_photo, gift_count, is_premium)
-                    if has_photo or gift_count > 0 or is_premium:
+                    if has_photo or gift_count > 0:
                         approved = await asyncio.to_thread(database.review_referral, user_id, True)
                         if approved and approved.get("approved"):
                             try:
@@ -2157,18 +2255,9 @@ async def verify_sub_task(req: TaskVerifyRequest, x_telegram_init_data: str = He
     try:
         member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=req.user_id)
         if member.status in ["member", "administrator", "creator"]:
-            with database.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, 'sub_channel') ON CONFLICT DO NOTHING RETURNING user_id",
-                        (req.user_id,)
-                    )
-                    first_time = cur.fetchone() is not None
-                    conn.commit()
+            first_time = database.task_complete_tickets(req.user_id, "sub_channel", 1)
             if not first_time:
                 return {"success": False, "error": "Награда за это задание уже получена!"}
-
-            database.add_user_tickets(req.user_id, 1)
             return {"success": True, "message": "Билет успешно начислен!"}
         else:
             return {"success": False, "error": "Вы еще не подписаны на канал!"}
@@ -2388,21 +2477,18 @@ def _mask(username: str) -> str:
     return "@" + username[:3] + "***" if username else "Игрок***"
 
 def _crash_refund(s):
-    """Возвращает ставку (после сбоя или перезапуска сервера)."""
+    """Возвращает ставку и подарок одной транзакцией после сбоя или перезапуска."""
     st = s["state"]
-    if st.get("gift_id") and not s["demo"]:
-        database.take_gift(st["gift_id"], "staked", "owned", s["user_id"])
-        database.game_finish(s["id"], "refunded", 0.0, st)
-    else:
-        database.game_finish(s["id"], "refunded", 0.0 if st.get("kind") == "gift" else s["bet"], st)
+    database.game_finish(s["id"], "refunded", 0.0 if st.get("kind") == "gift" else s["bet"], st)
 
 def _crash_win(b, mult):
     payout = _pay(b["amount"], mult)
-    done, bal = database.game_finish(b["sid"], "won", payout, {"round": CR["id"], "mult": mult})
+    state = {"round": CR["id"], "mult": mult}
+    if b.get("gift_id") and not b["demo"]:
+        state["gift_id"] = b["gift_id"]
+    done, bal = database.game_finish(b["sid"], "won", payout, state)
     if done:
         b.update(status="won", mult=mult, payout=payout, balance=bal)
-        if b.get("gift_id") and not b["demo"]:
-            database.take_gift(b["gift_id"], "staked", "wagered", b["user_id"])
     return done
 
 def _crash_settle_autos(el: float):
@@ -2413,10 +2499,12 @@ def _crash_settle_autos(el: float):
 def _crash_settle_end():
     for b in list(CR["bets"].values()):
         if b["status"] == "active":
-            database.game_finish(b["sid"], "lost", 0.0, {"round": CR["id"], "crash": CR["crash"]})
-            b.update(status="lost", mult=None, payout=0.0)
+            state = {"round": CR["id"], "crash": CR["crash"]}
             if b.get("gift_id") and not b["demo"]:
-                database.take_gift(b["gift_id"], "staked", "wagered", b["user_id"])
+                state["gift_id"] = b["gift_id"]
+            done, _ = database.game_finish(b["sid"], "lost", 0.0, state)
+            if done:
+                b.update(status="lost", mult=None, payout=0.0)
 
 async def _crash_play_round():
     seed = secrets.token_hex(32)
@@ -2477,14 +2565,13 @@ async def crash_bet(req: CrashBet, x_telegram_init_data: str = Header(default=""
         if g["value"] / STAR_PRICE_RUB < CRASH_GIFT_MIN_STARS - 0.01:
             raise HTTPException(status_code=400, detail=f"Подарок должен стоить от {CRASH_GIFT_MIN_STARS} ⭐")
         amount = round(g["value"] * (PAID_GIFT_SELL_RATE if g["source"] == "paid" else GIFT_SELL_RATE), 2)
-        if not database.take_gift(req.gift_id, "owned", "staked", req.user_id):
-            raise HTTPException(status_code=400, detail="Подарок уже недоступен")
         state.update(kind="gift", gift_id=req.gift_id)
         gift_info = {"name": g["name"], "icon": g["icon"]}
-        sid, bal = database.game_start(req.user_id, "crash", amount, state, False, charge=False)
-        if sid in ("exists", "funds"):
-            database.take_gift(req.gift_id, "staked", "owned", req.user_id)
-            raise HTTPException(status_code=409, detail="Не удалось принять ставку")
+        sid, bal = database.game_start_with_gift(req.user_id, "crash", req.gift_id, amount, state)
+        if sid == "exists":
+            raise HTTPException(status_code=409, detail="У вас уже есть активная ставка")
+        if sid == "gift":
+            raise HTTPException(status_code=400, detail="Подарок уже недоступен")
     else:
         amount = _bet(req.bet)
         if amount < CRASH_MIN_BET:
@@ -2779,6 +2866,8 @@ async def create_stars_invoice(req: InvoiceRequest, x_telegram_init_data: str = 
         raise HTTPException(status_code=500, detail="Бот не инициализирован")
     if req.stars < 10:
         raise HTTPException(status_code=400, detail="Минимум 10 звезд")
+    if req.stars > 999999:
+        raise HTTPException(status_code=400, detail="Максимум 999999 звезд за один инвойс")
     if STARS_INVOICE_MAX and req.stars > STARS_INVOICE_MAX:
         raise HTTPException(status_code=400, detail=f"Максимум {STARS_INVOICE_MAX} звезд за раз")
 
@@ -2895,8 +2984,11 @@ async def get_gram_rate() -> float:
     raise HTTPException(status_code=503, detail="Курс GRAM временно недоступен, попробуйте позже")
 
 @app.get("/api/gram/rate/debug")
-async def gram_rate_debug():
-    """Диагностика: какие источники курса отвечают с сервера (откройте адрес в браузере)."""
+async def gram_rate_debug(x_telegram_init_data: str = Header(default="")):
+    """Административная диагностика источников курса."""
+    tg_user = verify_init_data(x_telegram_init_data)
+    if not tg_user or not is_admin(int(tg_user.get("id", 0))):
+        raise HTTPException(status_code=403, detail="forbidden")
     diag = {}
     rate = await collect_gram_rate(diag, probe_all=True)
     return {"rate_rub": round(rate, 2), "sources": diag, "cached": round(_GRAM_RATE["v"], 2)}
@@ -2979,10 +3071,13 @@ async def process_gram_incoming():
     if not pend:
         return False
     by_comment = {p["comment"]: p for p in pend}
-    by_amount = {int(p["amount_nano"]): p for p in pend}
     for tx in reversed(await fetch_ton_incoming()):
-        p = by_comment.get(tx["comment"]) or by_amount.get(tx["value"])
+        # Сумма не является идентификатором: платёж принимается только с уникальным комментарием.
+        p = by_comment.get(tx["comment"])
         if not p:
+            continue
+        if int(tx["value"]) != int(p["amount_nano"]):
+            logger.warning("Gram payment amount mismatch for intent %s; transaction ignored", p["id"])
             continue
         rate = float(p["rate_rub"])
         if p["expired"]:   # платёж пришёл после окна: берём меньший из зафиксированного и текущего курса
@@ -2991,12 +3086,12 @@ async def process_gram_incoming():
             except Exception:
                 pass
         rub = round(tx["value"] / 1e9 * rate, 2)
-        uid = database.gram_credit(p["id"], tx["hash"], tx["value"], rub)
+        credit = database.gram_credit(p["id"], tx["hash"], tx["value"], rub)
         by_comment.pop(p["comment"], None)
-        by_amount.pop(int(p["amount_nano"]), None)
-        if not uid:
+        if not credit:
             continue
-        bonus, was_first = database.process_deposit_bonus(uid, rub)
+        uid = credit["user_id"]
+        bonus, was_first = credit["bonus"], credit["was_first"]
         logger.info(f"Gram: пользователь {uid} +{rub} ₽ (tx {tx['hash'][:10]}), бонус {bonus}")
         if bot:
             bonus_msg = f"\n🎁 <b>+{bonus:.2f} ₽</b> бонуса за {'первое пополнение' if was_first else 'пополнение'}!" if bonus > 0 else ""
@@ -3142,21 +3237,11 @@ async def buy_shop_gift(req: ShopBuyRequest, x_telegram_init_data: str = Header(
         raise HTTPException(status_code=400, detail="Такого товара нет в магазине")
 
     database.get_or_create_user(req.user_id, req.username)
-    if database.try_spend_tickets(req.user_id, price) is None:
+    order = database.create_shop_order_atomic(req.user_id, req.username, req.gift_name, price)
+    if not order:
         raise HTTPException(status_code=400, detail=f"Не хватает билетов! Нужно {price} 🎟")
-    updated_user = database.get_or_create_user(req.user_id)
-
-    # Записываем заказ в таблицу shop_orders
-    order_id = None
-    with database.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status)
-                VALUES (%s, %s, %s, %s, 'pending') RETURNING id;
-            """, (req.user_id, req.username, req.gift_name, price))
-            row = cur.fetchone()
-            order_id = row["id"] if isinstance(row, dict) else row[0]
-            conn.commit()
+    order_id = order["order_id"]
+    updated_user = {"tickets": order["tickets"]}
 
     gift_icon = "🎁"
     if "Сердечко" in req.gift_name: gift_icon = "💖"
@@ -3714,13 +3799,11 @@ async def sell_gift(req: GiftActionRequest, x_telegram_init_data: str = Header(d
         cond = await gift_conditions(req.user_id)
         if not cond["can_withdraw"]:
             raise HTTPException(status_code=403, detail="Сначала выполните условия")
-    gift = database.take_gift(req.gift_id, "owned", "sold", user_id=req.user_id)
-    if not gift:
+    rate = PAID_GIFT_SELL_RATE if info["source"] == "paid" else GIFT_SELL_RATE
+    result = database.sell_gift_atomic(req.gift_id, req.user_id, rate)
+    if not result:
         raise HTTPException(status_code=400, detail="Подарок не найден или уже обработан")
-    price = round(float(gift["value_rub"]) * (PAID_GIFT_SELL_RATE if info["source"] == "paid" else GIFT_SELL_RATE), 2)
-    database.update_user_balance(req.user_id, price)
-    u = database.get_or_create_user(req.user_id)
-    return {"success": True, "price": price, "new_balance": round(u["balance"], 2)}
+    return {"success": True, "price": result["price"], "new_balance": result["balance"]}
 
 @app.post("/api/gifts/withdraw")
 async def withdraw_gift(req: GiftActionRequest, x_telegram_init_data: str = Header(default="")):

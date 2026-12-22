@@ -2,6 +2,7 @@ import hashlib
 import secrets
 import random
 import os
+import math
 from datetime import datetime, timedelta, timezone
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -36,7 +37,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS users (
                     user_id BIGINT PRIMARY KEY,
                     username TEXT,
-                    balance REAL DEFAULT 0.0,
+                    balance NUMERIC(14, 2) DEFAULT 0.00,
                     tickets INTEGER DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
@@ -45,7 +46,7 @@ def init_db():
             # Авто-миграция недостающих колонок для имеющихся таблиц
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer_id BIGINT DEFAULT NULL;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_count INTEGER DEFAULT 0;")
-            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0.0;")
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned NUMERIC(14, 2) DEFAULT 0.00;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS has_deposited BOOLEAN DEFAULT FALSE;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited NUMERIC(14, 2) DEFAULT 0;")
             cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url TEXT;")
@@ -73,7 +74,7 @@ def init_db():
                     username TEXT,
                     stars INTEGER,
                     chance INTEGER,
-                    cost REAL,
+                    cost NUMERIC(12, 2),
                     is_win INTEGER,
                     tickets_won INTEGER DEFAULT 0,
                     recipient TEXT,
@@ -116,7 +117,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS promo_codes (
                     code TEXT PRIMARY KEY,
                     tickets INTEGER DEFAULT 0,
-                    rub REAL DEFAULT 0,
+                    rub NUMERIC(12, 2) DEFAULT 0.00,
                     max_uses INTEGER DEFAULT 0,
                     used INTEGER DEFAULT 0,
                     expires_at TIMESTAMP,
@@ -132,6 +133,29 @@ def init_db():
                     PRIMARY KEY (code, user_id)
                 );
             """)
+            # Денежные суммы должны храниться в decimal, а не в binary floating point.
+            # Для существующих таблиц выполняем округление до копеек только если колонка ещё REAL.
+            # Денежные суммы должны храниться в decimal, а не в binary floating point.
+            # Для старой схемы переводим REAL в NUMERIC с округлением до копеек.
+            for table_name, column_name, numeric_type in (
+                ("users", "balance", "NUMERIC(14, 2)"),
+                ("users", "ref_earned", "NUMERIC(14, 2)"),
+                ("games", "cost", "NUMERIC(12, 2)"),
+                ("promo_codes", "rub", "NUMERIC(12, 2)"),
+            ):
+                cursor.execute(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = %s AND column_name = %s",
+                    (table_name, column_name),
+                )
+                column_info = cursor.fetchone()
+                if column_info and column_info["data_type"] == "real":
+                    # Имена берутся только из приведённого выше внутреннего списка.
+                    cursor.execute(
+                        f"ALTER TABLE {table_name} ALTER COLUMN {column_name} TYPE {numeric_type} "
+                        f"USING ROUND({column_name}::numeric, 2)"
+                    )
+
             # Пополнения через Gram (TON Connect): намерение -> зачисление по найденной транзакции
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS gram_deposits (
@@ -175,6 +199,25 @@ def init_db():
                 );
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS deposit_log_user ON deposit_log (user_id, created_at);")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS stars_payments_done (
+                    charge_id TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    stars INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS shop_orders (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT,
+                    username TEXT,
+                    gift_name TEXT,
+                    ticket_cost INTEGER,
+                    status TEXT DEFAULT 'pending',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
             # Честная игра: сид сервера (зафиксирован хешем до ставки), сид клиента, номер ставки
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS fair_seeds (
@@ -479,18 +522,63 @@ def find_user(query: str):
             return None
 
 def update_user_balance(user_id: int, amount: float):
+    if not math.isfinite(float(amount)) or amount < 0:
+        raise ValueError("Сумма начисления должна быть конечной и неотрицательной")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (amount, user_id))
             conn.commit()
 
+
+def credit_stars_payment(user_id: int, charge_id: str, stars: int, rub_added: float) -> dict:
+    """Идемпотентно зачисляет Stars, сумму пополнений и бонус в одной транзакции."""
+    if not charge_id or stars <= 0 or rub_added <= 0:
+        raise ValueError("Некорректные данные платежа")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING",
+                (user_id,),
+            )
+            cursor.execute(
+                "INSERT INTO stars_payments_done (charge_id, user_id, stars) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING RETURNING charge_id",
+                (charge_id, user_id, stars),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return {"credited": False, "bonus": 0.0, "was_first": False}
+            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (rub_added, user_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Пользователь для платежа не найден")
+            cursor.execute(
+                "UPDATE users SET has_deposited = TRUE WHERE user_id = %s "
+                "AND COALESCE(has_deposited, FALSE) = FALSE RETURNING user_id",
+                (user_id,),
+            )
+            was_first = cursor.fetchone() is not None
+            cursor.execute(
+                "UPDATE users SET total_deposited = COALESCE(total_deposited, 0) + %s WHERE user_id = %s",
+                (rub_added, user_id),
+            )
+            cursor.execute("INSERT INTO deposit_log (user_id, amount_rub) VALUES (%s, %s)", (user_id, rub_added))
+            bonus = deposit_bonus_amount(rub_added, was_first)
+            if bonus > 0:
+                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (bonus, user_id))
+            conn.commit()
+            return {"credited": True, "bonus": bonus, "was_first": was_first}
+
 def set_user_balance(user_id: int, exact_balance: float):
+    if not math.isfinite(float(exact_balance)) or exact_balance < 0:
+        raise ValueError("Баланс должен быть конечным и неотрицательным")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET balance = %s WHERE user_id = %s", (exact_balance, user_id))
             conn.commit()
 
 def add_user_tickets(user_id: int, count: int = 1):
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        raise ValueError("Количество билетов должно быть положительным целым числом")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s", (count, user_id))
@@ -529,7 +617,7 @@ def get_stats():
 
 def try_spend_balance(user_id: int, amount: float):
     """Списывает amount с баланса одним запросом. Возвращает новый баланс или None, если средств не хватает."""
-    if amount <= 0:
+    if not math.isfinite(float(amount)) or amount <= 0:
         return None
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -543,7 +631,7 @@ def try_spend_balance(user_id: int, amount: float):
 
 def try_spend_tickets(user_id: int, count: int):
     """Списывает билеты одним запросом. Возвращает новый остаток или None, если билетов не хватает."""
-    if count <= 0:
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         return None
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -554,6 +642,63 @@ def try_spend_tickets(user_id: int, count: int):
             row = cursor.fetchone()
             conn.commit()
             return int(row["tickets"]) if row else None
+
+
+def create_shop_order_atomic(user_id: int, username: str, gift_name: str, ticket_cost: int):
+    """Списывает билеты и создаёт заказ магазина в одной транзакции."""
+    if ticket_cost <= 0:
+        raise ValueError("Некорректная цена товара")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE users SET tickets = tickets - %s WHERE user_id = %s AND tickets >= %s RETURNING tickets",
+                (ticket_cost, user_id, ticket_cost),
+            )
+            user = cursor.fetchone()
+            if not user:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "INSERT INTO shop_orders (user_id, username, gift_name, ticket_cost, status) "
+                "VALUES (%s, %s, %s, %s, 'pending') RETURNING id",
+                (user_id, (username or "").strip().lstrip("@"), gift_name, ticket_cost),
+            )
+            order = cursor.fetchone()
+            conn.commit()
+            return {"order_id": int(order["id"]), "tickets": int(user["tickets"])}
+
+
+def cancel_shop_order_atomic(order_id: int):
+    """Атомарно отменяет заказ в processing и возвращает билеты ровно один раз."""
+    if order_id <= 0:
+        return None
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE shop_orders SET status = 'cancelled' "
+                "WHERE id = %s AND status = 'processing' "
+                "RETURNING user_id, ticket_cost",
+                (order_id,),
+            )
+            order = cursor.fetchone()
+            if not order:
+                conn.rollback()
+                return None
+            user_id = order["user_id"]
+            ticket_cost = int(order["ticket_cost"])
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
+                (ticket_cost, user_id),
+            )
+            user = cursor.fetchone()
+            if not user:
+                raise RuntimeError("Не найден пользователь для возврата билетов")
+            conn.commit()
+            return {
+                "user_id": int(user_id),
+                "ticket_cost": ticket_cost,
+                "tickets": int(user["tickets"]),
+            }
 
 _CLAIMABLE_TABLES = ("payout_requests", "shop_orders")
 
@@ -571,6 +716,54 @@ def claim_request(table: str, req_id: int) -> bool:
             ok = cursor.fetchone() is not None
             conn.commit()
             return ok
+
+
+
+def cancel_payout_atomic(req_id: int):
+    """Атомарно отменяет processing-заявку и возвращает её стоимость пользователю ровно один раз."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE payout_requests
+                SET status = 'cancelled_refunded'
+                WHERE id = %s AND status = 'processing'
+                RETURNING user_id, cost
+                """,
+                (req_id,),
+            )
+            payout = cursor.fetchone()
+            if payout is None:
+                conn.rollback()
+                return None
+
+            user_id = payout["user_id"]
+            cost = payout["cost"]
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING user_id",
+                (cost, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+
+            conn.commit()
+            return {"user_id": user_id, "cost": cost}
+
+
+def complete_payout_request(req_id: int, status: str) -> bool:
+    """Разрешает только известные финальные статусы и переход processing -> completed."""
+    if status not in {"completed_sf", "completed_manual"}:
+        raise ValueError("bad payout status")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE payout_requests SET status = %s WHERE id = %s AND status = 'processing' RETURNING id",
+                (status, req_id),
+            )
+            completed = cursor.fetchone() is not None
+            conn.commit()
+            return completed
 
 def release_request(table: str, req_id: int):
     """Возвращает заявку из processing в pending (например, если выплата не прошла)."""
@@ -650,27 +843,48 @@ def save_referral_profile_check(user_id: int, has_photo: bool, gift_count: int, 
 
 
 def review_referral(user_id: int, approve: bool = True):
-    """Однократно начисляет пригласившему билет после подтверждения профиля."""
+    """Однократно фиксирует решение по рефералу; билет начисляется атомарно с одобрением."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT referrer_id, ref_reward_status FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
             row = cursor.fetchone()
             if not row or row["ref_reward_status"] != "pending" or not row["referrer_id"]:
                 return None
-            if approve:
+
+            if not approve:
                 cursor.execute("""
-                    UPDATE users SET ref_reward_status = 'approved', ref_reward_qualified = TRUE,
-                                     ref_rewarded_at = NOW()
+                    UPDATE users
+                    SET ref_reward_status = 'rejected', ref_reward_qualified = FALSE
                     WHERE user_id = %s AND ref_reward_status = 'pending'
+                    RETURNING user_id
                 """, (user_id,))
-                cursor.execute("UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
-                               (REF_TICKETS, row["referrer_id"]))
-                ref_row = cursor.fetchone()
+                if cursor.fetchone() is None:
+                    conn.rollback()
+                    return None
                 conn.commit()
-                return {"approved": True, "referrer_id": row["referrer_id"],
-                        "tickets": int(ref_row["tickets"]) if ref_row else None}
+                return {"approved": False, "referrer_id": row["referrer_id"], "tickets": None}
+
+            cursor.execute("""
+                UPDATE users
+                SET ref_reward_status = 'approved', ref_reward_qualified = TRUE,
+                    ref_rewarded_at = NOW()
+                WHERE user_id = %s AND ref_reward_status = 'pending'
+                RETURNING user_id
+            """, (user_id,))
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING tickets",
+                (REF_TICKETS, row["referrer_id"]),
+            )
+            ref_row = cursor.fetchone()
+            if ref_row is None:
+                conn.rollback()
+                return None
             conn.commit()
-            return {"approved": False, "referrer_id": row["referrer_id"], "tickets": None}
+            return {"approved": True, "referrer_id": row["referrer_id"],
+                    "tickets": int(ref_row["tickets"])}
 
 
 def get_referral_details(referrer_id: int, limit: int = 100) -> list:
@@ -1316,6 +1530,31 @@ def get_gift_admin(gift_id: int):
             return _gift_row(row) if row else None
 
 
+def sell_gift_atomic(gift_id: int, user_id: int, sell_rate: float) -> dict:
+    """Атомарно переводит owned -> sold и начисляет выручку."""
+    if not (0 < float(sell_rate) <= 1):
+        raise ValueError("Некорректный коэффициент продажи")
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE user_gifts SET status = 'sold' WHERE id = %s AND user_id = %s "
+                "AND status = 'owned' AND (expires_at IS NULL OR expires_at > NOW()) "
+                "RETURNING value_rub",
+                (gift_id, user_id),
+            )
+            gift = cursor.fetchone()
+            if not gift:
+                conn.rollback()
+                return None
+            price = round(float(gift["value_rub"]) * float(sell_rate), 2)
+            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (price, user_id))
+            user = cursor.fetchone()
+            if not user:
+                raise ValueError("Пользователь не найден")
+            conn.commit()
+            return {"price": price, "balance": round(float(user["balance"]), 2)}
+
+
 def take_gift(gift_id: int, from_status: str, to_status: str, user_id: int = None):
     """Атомарно переводит подарок из одного статуса в другой. Возвращает строку подарка или None
     (защита от двойной продажи/вывода и от чужих подарков, если задан user_id).
@@ -1572,8 +1811,7 @@ def get_balance(user_id: int) -> float:
             return float(row["balance"]) if row else 0.0
 
 def gram_create_intent(user_id: int, base_nano: int, rate_rub: float, ttl_min: int):
-    """Создаёт ожидаемый платёж. К сумме добавляется уникальный «хвост» из 4 знаков (до 0.00001 GRAM),
-    чтобы платёж находился и без комментария."""
+    """Создаёт ожидаемый платёж с уникальным комментарием; сумма проверяет размер платежа."""
     base_nano = (base_nano // 10000) * 10000
     with get_connection() as conn:
         with conn.cursor() as cursor:
@@ -1608,13 +1846,17 @@ def gram_pending():
             return [dict(r) for r in cursor.fetchall()]
 
 def gram_credit(intent_id: int, tx_hash: str, received_nano: int, credited_rub: float):
-    """Атомарно: помечает платёж оплаченным (одна транзакция сети — одно зачисление) и начисляет баланс."""
+    """Атомарно фиксирует GRAM-платёж, баланс, депозитный журнал и бонус."""
+    if not tx_hash or received_nano <= 0 or credited_rub <= 0:
+        raise ValueError("Некорректные данные GRAM-платежа")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             try:
                 cursor.execute(
                     "UPDATE gram_deposits SET status = 'done', tx_hash = %s, received_nano = %s, credited_rub = %s "
-                    "WHERE id = %s AND status = 'pending' RETURNING user_id", (tx_hash, received_nano, credited_rub, intent_id))
+                    "WHERE id = %s AND status = 'pending' RETURNING user_id",
+                    (tx_hash, received_nano, credited_rub, intent_id),
+                )
             except Exception:
                 conn.rollback()
                 return None
@@ -1622,9 +1864,33 @@ def gram_credit(intent_id: int, tx_hash: str, received_nano: int, credited_rub: 
             if not row:
                 conn.rollback()
                 return None
-            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (credited_rub, row["user_id"]))
+            user_id = row["user_id"]
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING user_id",
+                (credited_rub, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return None
+            cursor.execute(
+                "UPDATE users SET has_deposited = TRUE WHERE user_id = %s "
+                "AND COALESCE(has_deposited, FALSE) = FALSE RETURNING user_id",
+                (user_id,),
+            )
+            was_first = cursor.fetchone() is not None
+            cursor.execute(
+                "UPDATE users SET total_deposited = COALESCE(total_deposited, 0) + %s WHERE user_id = %s",
+                (credited_rub, user_id),
+            )
+            cursor.execute(
+                "INSERT INTO deposit_log (user_id, amount_rub) VALUES (%s, %s)",
+                (user_id, credited_rub),
+            )
+            bonus = deposit_bonus_amount(credited_rub, was_first)
+            if bonus > 0:
+                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s", (bonus, user_id))
             conn.commit()
-            return row["user_id"]
+            return {"user_id": user_id, "bonus": bonus, "was_first": was_first}
 
 
 # ---------------- Задания ----------------
@@ -1643,10 +1909,16 @@ def completed_task_ids(user_id: int):
             return {r["task_id"] for r in cursor.fetchall()}
 
 def task_start(user_id: int, task_id: str):
+    """Start/restart the visit timer; old timestamps must never be reusable."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("INSERT INTO task_starts (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (user_id, task_id))
-            conn.commit()
+            cursor.execute(
+                """INSERT INTO task_starts (user_id, task_id, started_at)
+                   VALUES (%s, %s, NOW())
+                   ON CONFLICT (user_id, task_id) DO UPDATE SET started_at = NOW()""",
+                (user_id, task_id),
+            )
+        conn.commit()
 
 def task_started_ago(user_id: int, task_id: str):
     """Сколько секунд назад игрок нажал на ссылку задания (None — не нажимал)."""
@@ -1657,17 +1929,48 @@ def task_started_ago(user_id: int, task_id: str):
             return float(row["s"]) if row else None
 
 def task_complete(user_id: int, task_id: str, reward_rub: float):
-    """Атомарно: отмечает задание выполненным и начисляет рубли. Возвращает новый баланс или None, если уже выполнено."""
+    """Atomically mark a task complete and credit its RUB reward."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id", (user_id, task_id))
+            cursor.execute(
+                "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id",
+                (user_id, task_id),
+            )
             if cursor.fetchone() is None:
                 conn.rollback()
                 return None
-            cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (reward_rub, user_id))
+            cursor.execute(
+                "UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance",
+                (reward_rub, user_id),
+            )
             row = cursor.fetchone()
+            if row is None:
+                conn.rollback()
+                return None
             conn.commit()
-            return float(row["balance"]) if row else None
+            return float(row["balance"])
+
+
+def task_complete_tickets(user_id: int, task_id: str, ticket_count: int = 1):
+    """Atomically mark a task complete and credit its ticket reward exactly once."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO completed_tasks (user_id, task_id) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING user_id",
+                (user_id, task_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return False
+            cursor.execute(
+                "UPDATE users SET tickets = tickets + %s WHERE user_id = %s RETURNING user_id",
+                (ticket_count, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return False
+            conn.commit()
+            return True
 
 # ---------------- Игры ----------------
 from psycopg2.extras import Json
@@ -1691,6 +1994,7 @@ def game_start(user_id: int, game: str, bet: float, state: dict, demo: bool = Fa
     """Начинает игру с состоянием. Возвращает (id сессии, баланс) или ('exists', id) / ('funds', None)."""
     with get_connection() as conn:
         with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"game-session:{user_id}:{game}",))
             cursor.execute("UPDATE game_sessions SET status = 'abandoned', finished_at = NOW() WHERE user_id = %s AND game = %s AND status = 'active' AND demo", (user_id, game))
             if not demo:
                 cursor.execute("SELECT id FROM game_sessions WHERE user_id = %s AND game = %s AND status = 'active' AND NOT demo LIMIT 1", (user_id, game))
@@ -1739,7 +2043,9 @@ def game_update(session_id: int, state: dict):
             conn.commit()
 
 def game_finish(session_id: int, status: str, payout: float, state: dict):
-    """Закрывает активную игру ровно один раз и начисляет выигрыш. Возвращает (закрыто_сейчас, баланс или None)."""
+    """Атомарно закрывает игру, начисляет выигрыш и переводит поставленный подарок."""
+    if status not in {"won", "lost", "refunded", "abandoned"}:
+        raise ValueError("bad game status")
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -1751,10 +2057,77 @@ def game_finish(session_id: int, status: str, payout: float, state: dict):
                 return False, None
             balance = None
             if not row["demo"]:
-                cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (payout, row["user_id"]))
-                balance = float(cursor.fetchone()["balance"])
+                gift_id = state.get("gift_id")
+                if gift_id:
+                    gift_status = "owned" if status == "refunded" else "wagered"
+                    cursor.execute(
+                        "UPDATE user_gifts SET status = %s WHERE id = %s AND user_id = %s AND status = 'staked' RETURNING id",
+                        (gift_status, gift_id, row["user_id"]),
+                    )
+                    if cursor.fetchone() is None:
+                        conn.rollback()
+                        return False, None
+                if payout:
+                    cursor.execute("UPDATE users SET balance = balance + %s WHERE user_id = %s RETURNING balance", (payout, row["user_id"]))
+                    user = cursor.fetchone()
+                    if user is None:
+                        raise ValueError("user for game settlement not found")
+                    balance = float(user["balance"])
             conn.commit()
             return True, balance
+
+
+def game_start_with_gift(user_id: int, game: str, gift_id: int, bet_value: float, state: dict):
+    """Атомарно переводит подарок owned -> staked и создаёт игровую сессию."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"game-session:{user_id}:{game}",))
+            cursor.execute(
+                "SELECT id FROM game_sessions WHERE user_id = %s AND game = %s AND status = 'active' AND NOT demo LIMIT 1",
+                (user_id, game),
+            )
+            active = cursor.fetchone()
+            if active:
+                conn.rollback()
+                return "exists", active["id"]
+            cursor.execute(
+                "UPDATE user_gifts SET status = 'staked' WHERE id = %s AND user_id = %s AND status = 'owned' "
+                "AND (expires_at IS NULL OR expires_at > NOW()) RETURNING id",
+                (gift_id, user_id),
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return "gift", None
+            state = {**state, "gift_id": gift_id, "kind": "gift"}
+            cursor.execute(
+                "INSERT INTO game_sessions (user_id, game, bet, demo, state) VALUES (%s, %s, %s, FALSE, %s) RETURNING id",
+                (user_id, game, bet_value, Json(state)),
+            )
+            sid = cursor.fetchone()["id"]
+            conn.commit()
+            return sid, None
+
+
+def recover_orphaned_staked_gifts() -> int:
+    """Возвращает owned подарки, оставшиеся staked без активной игровой сессии."""
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE user_gifts AS gift
+                SET status = 'owned'
+                WHERE gift.status = 'staked'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM game_sessions AS session
+                      WHERE session.status = 'active'
+                        AND session.state->>'gift_id' = gift.id::text
+                  )
+                RETURNING gift.id
+                """
+            )
+            count = len(cursor.fetchall())
+            conn.commit()
+            return count
 
 
 def get_week_deposits(user_id: int) -> float:
