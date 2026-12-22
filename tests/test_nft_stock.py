@@ -333,3 +333,32 @@ def test_shop_order_creation_and_ticket_deduction_are_atomic():
             assert cur.fetchone()["tickets"] == 20
             cur.execute("SELECT COUNT(*) AS n FROM shop_orders WHERE user_id = %s", (uid,))
             assert cur.fetchone()["n"] == 1
+
+def test_shop_cancel_returns_tickets_once_atomically():
+    uid = _user_id()
+    _create_user(uid)
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET tickets = 100 WHERE user_id = %s", (uid,))
+        conn.commit()
+
+    order = database.create_shop_order_atomic(uid, f"player{uid}", "Тестовый товар", 80)
+    assert order is not None
+    order_id = order["order_id"]
+    assert order["tickets"] == 20
+    assert database.claim_request("shop_orders", order_id) is True
+
+    first = database.cancel_shop_order_atomic(order_id)
+    second = database.cancel_shop_order_atomic(order_id)
+
+    assert first is not None
+    assert first["user_id"] == uid
+    assert first["ticket_cost"] == 80
+    assert second is None
+    with database.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT tickets FROM users WHERE user_id = %s", (uid,))
+            assert cur.fetchone()["tickets"] == 100
+            cur.execute("SELECT status FROM shop_orders WHERE id = %s", (order_id,))
+            assert cur.fetchone()["status"] == "cancelled"
+
